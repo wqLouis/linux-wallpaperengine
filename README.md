@@ -62,9 +62,9 @@ Every tagged release publishes SHA256-verified artifacts (`SHA256SUMS.txt`):
   - **Fedora / RHEL / openSUSE** — `.rpm` (`linux-wallpaper-engine-cli-*.x86_64.rpm`, `linux-wallpaper-engine-gui-*.x86_64.rpm`)
   - **Portable AppImage** — `.AppImage` (`lwe-cli-*-x86_64.AppImage`, `lwe-gui-*-x86_64.AppImage`)
   - **Raw native binaries** — `lwe-cli-linux-x86_64` / `lwe-gui-linux-x86_64` (and `.tar.gz` archives)
-- **macOS (`arm64` Apple Silicon & `x86_64` Intel)**
-  - **App bundle** — `Linux-Wallpaper-Engine-*-macos-{arm64,x86_64}.dmg` and `.app.zip` (bundles `lwe-gui` & `lwe-cli`, ad-hoc signed)
-  - **Raw native binaries** — `lwe-cli-macos-{arm64,x86_64}` / `lwe-gui-macos-{arm64,x86_64}` (and `.tar.gz` archives)
+- **macOS (`arm64` Apple Silicon)**
+  - **App bundle** — `Linux-Wallpaper-Engine-*-macos-arm64.dmg` and `.app.zip` (bundles `lwe-gui` & `lwe-cli`, ad-hoc signed)
+  - **Raw native binaries** — `lwe-cli-macos-arm64` / `lwe-gui-macos-arm64` (and `.tar.gz` archives)
 
 ### Build dependencies
 
