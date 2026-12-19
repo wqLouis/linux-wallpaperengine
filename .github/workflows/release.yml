@@ -41,7 +41,13 @@ jobs:
             libasound2-dev \
             libfontconfig-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
             libavcodec-dev \
+            libavdevice-dev \
+            libavfilter-dev \
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
@@ -148,7 +154,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: wqLouis <https://github.com/wqLouis/linux-wallpaperengine>
-          Depends: libc6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libvulkan1 | mesa-vulkan-drivers
+          Depends: libc6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | mesa-vulkan-drivers
           Description: Yet another Linux Wallpaper Engine (GUI)
            Native system-tray graphical interface for Linux Wallpaper Engine.
           EOF
@@ -196,7 +202,7 @@ jobs:
           License:        GPL-3.0-only
           URL:            https://github.com/wqLouis/linux-wallpaperengine
           BuildArch:      x86_64
-          Requires:       alsa-lib, fontconfig, libxkbcommon, vulkan-loader
+          Requires:       alsa-lib, fontconfig, libxkbcommon, libxkbcommon-x11, vulkan-loader
           AutoReqProv:    no
 
           %description
@@ -265,7 +271,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
           - os: macos-15-intel
             arch: x86_64
