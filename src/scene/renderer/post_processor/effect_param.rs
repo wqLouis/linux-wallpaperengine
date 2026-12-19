@@ -37,6 +37,12 @@ impl UniformLayout {
         self.total_size
     }
 
+    /// Byte offset of `name` if it exists in the layout with exact `expected_size`.
+    pub fn offset_of(&self, name: &str, expected_size: u64) -> Option<usize> {
+        let &(off, size) = self.offsets.get(name)?;
+        (size == expected_size).then_some(off as usize)
+    }
+
     /// Write a value into the uniform buffer at the offset for `name`.
     /// Returns false if `name` is not in the layout (no-op for optional uniforms).
     fn write(&self, buf: &mut [u8], name: &str, data: &[u8]) -> bool {
@@ -68,19 +74,90 @@ impl UniformLayout {
 
     /// Write a mat4 in column-major order (GLSL convention).
     pub fn write_mat4(&self, buf: &mut [u8], name: &str, value: &[[f32; 4]; 4]) -> bool {
-        // Flatten column-major: value[col][row]
-        let mut flat = [0u8; 64];
-        for (col, row_data) in value.iter().enumerate() {
-            for (row, &v) in row_data.iter().enumerate() {
-                let idx = col * 16 + row * 4;
-                flat[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        self.write(buf, name, &flat)
+        self.write(buf, name, bytemuck::bytes_of(value))
     }
 
     fn write_all_defaults(&self, buf: &mut [u8]) {
         buf.fill(0);
+    }
+
+    /// Pre-bake all static effect uniforms (identity matrices, texture
+    /// resolutions, and material constants) into `buf` once at load time.
+    pub fn populate_static_params(
+        &self,
+        buf: &mut [u8],
+        constants: &Map<String, serde_json::Value>,
+        material_keys: &Map<String, String>,
+        tex_resolutions: &Map<String, [f32; 4]>,
+    ) {
+        self.write_all_defaults(buf);
+
+        let identity: [[f32; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        self.write_mat4(buf, "g_ModelViewProjectionMatrix", &identity);
+        self.write_mat4(buf, "g_EffectTextureProjectionMatrix", &identity);
+        self.write_mat4(buf, "g_EffectTextureProjectionMatrixInverse", &identity);
+
+        for (name, res) in tex_resolutions {
+            self.write_vec4(buf, name, *res);
+        }
+
+        for (material_key, value) in constants {
+            let uniform_name = material_keys
+                .get(material_key)
+                .map(String::as_str)
+                .unwrap_or(material_key.as_str());
+
+            // Resolve scene values that have a script/value wrapper:
+            //   {"script": "...", "value": <inner>}  →  <inner>
+            let value = match value {
+                serde_json::Value::Object(obj) => obj.get("value").unwrap_or(value),
+                _ => value,
+            };
+
+            match value {
+                serde_json::Value::Number(n) => {
+                    if let Some(v) = n.as_f64() {
+                        let _ = self.write_f32(buf, uniform_name, v as f32);
+                    }
+                }
+                serde_json::Value::String(s) => {
+                    let mut parts = [0.0f32; 4];
+                    let mut count = 0usize;
+                    for p in s.split_whitespace() {
+                        if let Ok(v) = p.parse::<f32>() {
+                            if count == 4 {
+                                count = 5;
+                                break;
+                            }
+                            parts[count] = v;
+                            count += 1;
+                        }
+                    }
+                    match count {
+                        2 => {
+                            let _ = self.write_vec2(buf, uniform_name, [parts[0], parts[1]]);
+                        }
+                        3 => {
+                            let _ = self.write_vec3(
+                                buf,
+                                uniform_name,
+                                [parts[0], parts[1], parts[2]],
+                            );
+                        }
+                        4 => {
+                            let _ = self.write_vec4(buf, uniform_name, parts);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn populate_effect_params(
@@ -92,10 +169,11 @@ impl UniformLayout {
         projection: &[[f32; 4]; 4],
         sys: &SystemUniforms,
     ) {
-        self.write_all_defaults(buf);
+        self.populate_static_params(buf, constants, material_keys, &sys.tex_resolutions);
 
         self.write_f32(buf, "g_Time", time);
         self.write_mat4(buf, "g_ModelViewProjectionMatrix", projection);
+        self.write_mat4(buf, "g_EffectTextureProjectionMatrix", projection);
 
         self.write(
             buf,
@@ -107,70 +185,7 @@ impl UniformLayout {
             ]),
         );
 
-        self.write_mat4(buf, "g_EffectTextureProjectionMatrix", projection);
-        self.write_mat4(
-            buf,
-            "g_EffectTextureProjectionMatrixInverse",
-            &[
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        );
-
         self.write_vec2(buf, "g_ParallaxPosition", sys.cursor_position);
-
-        for (name, res) in &sys.tex_resolutions {
-            self.write_vec4(buf, name, *res);
-        }
-
-        for (material_key, value) in constants {
-            let uniform_name = material_keys
-                .get(material_key)
-                .cloned()
-                .unwrap_or_else(|| material_key.clone());
-
-            // Resolve scene values that have a script/value wrapper:
-            //   {"script": "...", "value": <inner>}  →  <inner>
-            let resolved = match value {
-                serde_json::Value::Object(obj) => obj.get("value").cloned(),
-                _ => None,
-            };
-            let value = resolved.as_ref().unwrap_or(value);
-
-            match value {
-                serde_json::Value::Number(n) => {
-                    if let Some(v) = n.as_f64() {
-                        let _ = self.write_f32(buf, &uniform_name, v as f32);
-                    }
-                }
-                serde_json::Value::String(s) => {
-                    let parts: Vec<f32> = s
-                        .split_whitespace()
-                        .filter_map(|p| p.parse::<f32>().ok())
-                        .collect();
-                    match parts.len() {
-                        2 => {
-                            let _ = self.write_vec2(buf, &uniform_name, [parts[0], parts[1]]);
-                        }
-                        3 => {
-                            let _ =
-                                self.write_vec3(buf, &uniform_name, [parts[0], parts[1], parts[2]]);
-                        }
-                        4 => {
-                            let _ = self.write_vec4(
-                                buf,
-                                &uniform_name,
-                                [parts[0], parts[1], parts[2], parts[3]],
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 }
 

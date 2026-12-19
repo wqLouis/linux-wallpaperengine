@@ -25,11 +25,12 @@ https://github.com/user-attachments/assets/16891f80-30ca-482c-9f25-17b0b8fdeca5
 ### Supported
 
 - **wlr-layer-shell (Wayland)** — the wallpaper is rendered as a `Layer::Background` surface behind every window, with fractional scaling support.
-- **GNOME** — GNOME Shell has no layer shell, so the frames are rendered off-screen and streamed to a companion [GNOME Shell extension](gnome-extension/README.md) that shows them as the desktop background.
+- **GNOME** — GNOME Shell has no layer shell, so frames are rendered off-screen with **double-buffered GPU readback and memory-mapped `/dev/shm` transfer** and streamed to a companion [GNOME Shell extension](gnome-extension/README.md) that shows them as the desktop background.
 - **Graphical interface** — a native tray application (built with [gpui-ce](https://crates.io/crates/gpui-ce)) that lists the wallpapers of a workshop folder and renders the one that is picked.
-- **Effect shaders** — the GLSL post-processing shaders of Wallpaper Engine (bloom, water ripples, …) are translated to WGSL and compiled at runtime.
-- **Puppet rendering** — `.mdl` models are parsed and rendered as animated, CPU-skinned meshes.
+- **Effect shaders** — the GLSL post-processing shaders of Wallpaper Engine (bloom, water ripples, …) are translated to WGSL and compiled at runtime, with **pre-baked static uniform buffers** and zero-allocation ping-pong passes.
+- **Puppet rendering** — `.mdl` models are parsed and rendered as animated, **GPU-skinned** meshes (vertex-shader skinning via bone storage buffers).
 - **Audio** — the audio tracks of a scene are played in a loop.
+- **Unified `wgpu 29` backend** — CLI and GUI share a single `wgpu 29` / `naga 29` dependency stack with trimmed features and size-optimized dependencies.
 
 ### Not supported
 
@@ -41,6 +42,29 @@ https://github.com/user-attachments/assets/16891f80-30ca-482c-9f25-17b0b8fdeca5
 ---
 
 ## Installation
+
+### Quick Install (Linux & macOS — interactive TUI)
+
+Detects your OS, version, CPU architecture, and package manager automatically, then opens an interactive TUI to pick `lwe-cli`, `lwe-gui` / `Linux Wallpaper Engine.app`, package format (`.deb`, `.rpm`, `.AppImage`, raw native binary, or macOS `.app`), install scope, and runtime dependencies — downloading SHA256-verified artifacts from the latest GitHub Release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wqLouis/linux-wallpaperengine/master/packaging/install.sh | bash
+```
+
+Non-interactive flags are also supported (`--cli`, `--gui`, `--all`, `--format <native|deb|rpm|appimage|app>`, `--gnome`, `--no-gnome`, `--user`, `--system`, `--no-deps`, `--yes`, `--version <tag>`).
+
+### Pre-built packages (GitHub Releases)
+
+Every tagged release publishes SHA256-verified artifacts (`SHA256SUMS.txt`):
+
+- **Linux (`x86_64`)**
+  - **Debian / Ubuntu** — `.deb` (`linux-wallpaper-engine-cli_*_amd64.deb`, `linux-wallpaper-engine-gui_*_amd64.deb`)
+  - **Fedora / RHEL / openSUSE** — `.rpm` (`linux-wallpaper-engine-cli-*.x86_64.rpm`, `linux-wallpaper-engine-gui-*.x86_64.rpm`)
+  - **Portable AppImage** — `.AppImage` (`lwe-cli-*-x86_64.AppImage`, `lwe-gui-*-x86_64.AppImage`)
+  - **Raw native binaries** — `lwe-cli-linux-x86_64` / `lwe-gui-linux-x86_64` (and `.tar.gz` archives)
+- **macOS (`arm64` Apple Silicon & `x86_64` Intel)**
+  - **App bundle** — `Linux-Wallpaper-Engine-*-macos-{arm64,x86_64}.dmg` and `.app.zip` (bundles `lwe-gui` & `lwe-cli`, ad-hoc signed)
+  - **Raw native binaries** — `lwe-cli-macos-{arm64,x86_64}` / `lwe-gui-macos-{arm64,x86_64}` (and `.tar.gz` archives)
 
 ### Build dependencies
 

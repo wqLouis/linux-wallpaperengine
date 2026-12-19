@@ -21,12 +21,13 @@ exclude = ["src/pkg_parser"]
 # `ahash` uses by default is not needed.  Dropping it also removes the
 # `getrandom` dependency, which does not build for `wasm32-unknown-unknown`.
 ahash = { version = "0.8.12", default-features = false, features = ["std", "no-rng"] }
-bytemuck = "1.25.0"
+bytemuck = { version = "1.25.0", features = ["derive"] }
 log = "0.4"
+memmap2 = "0.9"
 pkg_parser = { path = "src/pkg_parser" }
 glam = "0.31.0"
 hashbrown = { version = "0.15.5", features = ["serde"] }
-indicatif = "0.18.3"
+indicatif = { version = "0.18.3", default-features = false }
 pollster = "0.4.0"
 raw-window-handle = "0.6.2"
 rodio = { version = "0.21.1", default-features = false, features = [
@@ -39,18 +40,18 @@ rodio = { version = "0.21.1", default-features = false, features = [
 ] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149" }
-smithay-client-toolkit = "0.20.0"
+smithay-client-toolkit = { version = "0.20.0", default-features = false }
 wayland-client = "0.31.12"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wgpu = { version = "28.0.0", features = ["glsl"] }
-winit = "0.30.12"
+wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl", "glsl"] }
+winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zbus = "5"
 
 [dev-dependencies]
 # The shader preprocessor is verified against the shader compiler wgpu uses:
 # the tests preprocess a shader that Wallpaper Engine accepts but naga
 # rejects and check that the preprocessed shader compiles and validates.
-naga = { version = "28.0.0", features = ["glsl-in"] }
+naga = { version = "29.0.4", features = ["glsl-in"] }
 
 [profile.release]
 opt-level = 3
@@ -60,3 +61,6 @@ lto = "fat"
 panic = "abort"
 codegen-units = 1
 overflow-checks = false
+
+[profile.release.package."*"]
+opt-level = "z"

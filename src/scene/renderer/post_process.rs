@@ -1,9 +1,14 @@
 use wgpu::*;
 
+use super::vertex::{NDC_VERTICES, Vertex};
+
 pub struct PostProcess {
     pub sampler: Sampler,
     pub layout: BindGroupLayout,
     pub blank_texture: Texture,
+    /// Shared full-screen NDC quad buffers used by all intermediate passes.
+    pub ndc_vbuf: Buffer,
+    pub ndc_ibuf: Buffer,
     /// Whether CLEAR_TEXTURE feature is available (GPU-side texture clear).
     pub has_clear_texture: bool,
 }
@@ -87,10 +92,28 @@ impl PostProcess {
             },
         );
 
+        let ndc_vbuf = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<Vertex>() as u64 * 4,
+            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&ndc_vbuf, 0, bytemuck::bytes_of(&NDC_VERTICES));
+
+        let ndc_ibuf = device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: std::mem::size_of::<u32>() as u64 * 6,
+            usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&ndc_ibuf, 0, bytemuck::bytes_of(&[0u32, 2, 1, 0, 3, 2]));
+
         Self {
             sampler,
             layout,
             blank_texture,
+            ndc_vbuf,
+            ndc_ibuf,
             has_clear_texture,
         }
     }

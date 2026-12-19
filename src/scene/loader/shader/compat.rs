@@ -46,6 +46,8 @@
 //! becomes `atan` and the reserved words `sample` and `packed` are renamed
 //! when they are used as identifiers.
 
+use std::borrow::Cow;
+
 use crate::collections::{Map, Set};
 
 /// Apply the compatibility rewrites that apply to every line of shader code.
@@ -57,22 +59,50 @@ pub fn apply_line(
     sampler_set: &Set<&str>,
     varying_types: &Map<String, String>,
 ) -> String {
-    let mut t = line.to_string();
-    t = super::dialect::rewrite_casts(&t);
-    t = replace_saturate(&t);
-    t = replace_frac(&t);
-    t = t.replace("texSample2D(", "texture(");
-    t = t.replace("texSample2DLod(", "textureLod(");
-    t = replace_back_buffer_samples(&t);
-    t = replace_texture_loads(&t);
-    t = replace_clip(&t);
-    t = t.replace("gl_FragColor", "_fragColor");
-    t = replace_mul(&t);
-    t = replace_texture_calls(&t, sampler_set);
-    t = fix_implicit_truncation(&t, varying_types);
-    t = replace_bool_arithmetic(&t);
-    t = replace_float_as_bool(&t);
-    t
+    let mut t: Cow<'_, str> = Cow::Borrowed(line);
+    if t.contains("CAST") {
+        t = Cow::Owned(super::dialect::rewrite_casts(&t));
+    }
+    if t.contains("saturate(") {
+        t = Cow::Owned(replace_saturate(&t));
+    }
+    if t.contains("frac(") {
+        t = Cow::Owned(replace_frac(&t));
+    }
+    if t.contains("texSample2D(") {
+        t = Cow::Owned(t.replace("texSample2D(", "texture("));
+    }
+    if t.contains("texSample2DLod(") {
+        t = Cow::Owned(t.replace("texSample2DLod(", "textureLod("));
+    }
+    if t.contains("texSample2DBackBuffer(") {
+        t = Cow::Owned(replace_back_buffer_samples(&t));
+    }
+    if t.contains("texLoad2D(") {
+        t = Cow::Owned(replace_texture_loads(&t));
+    }
+    if t.contains("clip(") {
+        t = Cow::Owned(replace_clip(&t));
+    }
+    if t.contains("gl_FragColor") {
+        t = Cow::Owned(t.replace("gl_FragColor", "_fragColor"));
+    }
+    if t.contains("mul(") {
+        t = Cow::Owned(replace_mul(&t));
+    }
+    if t.contains("texture(") || t.contains("textureLod(") {
+        t = Cow::Owned(replace_texture_calls(&t, sampler_set));
+    }
+    if !varying_types.is_empty() && t.contains('=') {
+        t = Cow::Owned(fix_implicit_truncation(&t, varying_types));
+    }
+    if t.contains("==") || t.contains("!=") || t.contains('<') || t.contains('>') {
+        t = Cow::Owned(replace_bool_arithmetic(&t));
+    }
+    if t.contains('?') {
+        t = Cow::Owned(replace_float_as_bool(&t));
+    }
+    t.into_owned()
 }
 
 /// Apply the compatibility rewrites that apply to the body of a shader.
@@ -85,10 +115,18 @@ pub fn apply_body_line(
     varying_types: &Map<String, String>,
 ) -> String {
     let mut t = apply_line(line, sampler_set, varying_types);
-    t = t.replace("ddx(", "dFdx(");
-    t = t.replace("ddy(", "dFdy(");
-    t = t.replace("atan2(", "atan(");
-    t = replace_reserved_identifiers(&t);
+    if t.contains("ddx(") {
+        t = t.replace("ddx(", "dFdx(");
+    }
+    if t.contains("ddy(") {
+        t = t.replace("ddy(", "dFdy(");
+    }
+    if t.contains("atan2(") {
+        t = t.replace("atan2(", "atan(");
+    }
+    if t.contains("sample") || t.contains("packed") {
+        t = replace_reserved_identifiers(&t);
+    }
     t
 }
 

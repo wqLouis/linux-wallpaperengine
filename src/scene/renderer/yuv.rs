@@ -106,7 +106,7 @@ impl YuvConverter {
 
             let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
                 label: Some("yuv2rgb.pipeline_layout"),
-                bind_group_layouts: &[&layout],
+                bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
 
@@ -223,6 +223,7 @@ impl YuvConverter {
             v,
             bind_group,
             params,
+            last_colorspace: std::cell::Cell::new(None),
         }
     }
 
@@ -268,6 +269,8 @@ pub struct YuvTarget {
     bind_group: BindGroup,
     /// The uniform buffer with the matrix of the colour space.
     params: Buffer,
+    /// Last uploaded colour space, to skip redundant uniform writes.
+    last_colorspace: std::cell::Cell<Option<YuvColorspace>>,
 }
 
 impl YuvTarget {
@@ -277,8 +280,11 @@ impl YuvTarget {
         write_plane(queue, &self.u, u);
         write_plane(queue, &self.v, v);
 
-        let params = YuvParams::new(colorspace);
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        if self.last_colorspace.get() != Some(colorspace) {
+            let params = YuvParams::new(colorspace);
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+            self.last_colorspace.set(Some(colorspace));
+        }
     }
 }
 

@@ -9,7 +9,7 @@ name = "lwe-cli"
 path = "src/main.rs"
 
 [dependencies]
-clap = { version = "4.5.58", features = ["derive"] }
-env_logger = "0.11"
+clap = { version = "4.5.58", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"
 linux-wallpaper-engine = { path = "../.." }

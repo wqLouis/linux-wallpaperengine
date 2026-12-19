@@ -37,7 +37,6 @@ pub struct FrameParams<'a> {
 /// host and draw the wallpaper without it.
 pub fn render_intermediate_passes(
     encoder: &mut CommandEncoder,
-    device: &Device,
     draw_queue: &DrawQueue,
     frame: &FrameParams,
     staging: &mut Vec<u8>,
@@ -72,24 +71,13 @@ pub fn render_intermediate_passes(
             draw_object.effect_steps.len(),
         );
 
-        // Step 1: clear ping-pong textures using GPU-side clear if available,
-        // then copy source texture → view_a.
-        if frame.post_process.has_clear_texture {
-            // Use CLEAR_TEXTURE feature for zero-cost GPU clears.
-            let subresource = ImageSubresourceRange {
-                aspect: TextureAspect::All,
-                base_mip_level: 0,
-                mip_level_count: None,
-                base_array_layer: 0,
-                array_layer_count: None,
-            };
-            encoder.clear_texture(&pp.tex_a, &subresource);
-            encoder.clear_texture(&pp.tex_b, &subresource);
-        }
+        // Step 1: copy source texture → view_a.
+        // Every pass (including copy_texture) opens with LoadOp::Clear, so
+        // explicit clear_texture calls before the copy are redundant.
         copy_texture(
             encoder,
             &draw_queue.copy_pipeline,
-            pp,
+            frame.post_process,
             &draw_object.bindgroup,
             proj_bg,
             &pp.view_a,
@@ -194,31 +182,17 @@ pub fn render_intermediate_passes(
                     );
                     pass.set_immediates(0, data);
                 }
-                pass.set_vertex_buffer(0, pp.ndc_vbuf.slice(..));
-                pass.set_index_buffer(pp.ndc_ibuf.slice(..), IndexFormat::Uint32);
+                pass.set_vertex_buffer(0, frame.post_process.ndc_vbuf.slice(..));
+                pass.set_index_buffer(frame.post_process.ndc_ibuf.slice(..), IndexFormat::Uint32);
                 pass.set_bind_group(0, inter_bg, &[]);
                 pass.set_bind_group(1, proj_bg, &[]);
                 pass.draw_indexed(0..6, 0, 0..1);
             }
         }
 
-        // Step 3: ensure final result is in view_a.
-        if !cur_is_a {
-            let bg = pp.make_bindgroup(
-                device,
-                &frame.post_process.layout,
-                &frame.post_process.sampler,
-                &pp.view_b,
-            );
-            copy_texture(
-                encoder,
-                &draw_queue.copy_pipeline,
-                pp,
-                &bg,
-                proj_bg,
-                &pp.view_a,
-            );
-        }
+        // Record which ping-pong view holds the final output so the final pass
+        // can bind its pre-cached bind group directly without an extra copy.
+        pp.final_is_a.set(cur_is_a);
     }
 
     log::trace!("intermediate passes done");
@@ -229,7 +203,7 @@ pub fn render_intermediate_passes(
 fn copy_texture(
     encoder: &mut CommandEncoder,
     pipeline: &RenderPipeline,
-    pp: &super::ping_pong::PingPongTextures,
+    post_process: &PostProcess,
     bindgroup: &BindGroup,
     proj_bg: &BindGroup,
     dst_view: &TextureView,
@@ -253,8 +227,8 @@ fn copy_texture(
         ..Default::default()
     });
     pass.set_pipeline(pipeline);
-    pass.set_vertex_buffer(0, pp.ndc_vbuf.slice(..));
-    pass.set_index_buffer(pp.ndc_ibuf.slice(..), IndexFormat::Uint32);
+    pass.set_vertex_buffer(0, post_process.ndc_vbuf.slice(..));
+    pass.set_index_buffer(post_process.ndc_ibuf.slice(..), IndexFormat::Uint32);
     pass.set_bind_group(0, bindgroup, &[]);
     pass.set_bind_group(1, proj_bg, &[]);
     pass.draw_indexed(0..6, 0, 0..1);

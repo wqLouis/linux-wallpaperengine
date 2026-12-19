@@ -38,9 +38,9 @@
 use std::rc::Rc;
 
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
-use pkg_parser::pkg_parser::mdl_parser::{AnimationClip, BoneEntry, Keyframe, MdlFile, Track};
+use pkg_parser::pkg_parser::mdl_parser::{AnimationClip, Keyframe, MdlFile, Track};
 
-use crate::scene::renderer::vertex::Vertex;
+use crate::scene::renderer::vertex::{SkinnedVertex, Vertex};
 
 /// Animation clip selected for an object, plus its playback parameters.
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +73,14 @@ pub struct PuppetMesh {
     pub indices: Vec<u32>,
     /// Inverse bind-pose world matrix, one per bone.
     pub bind_world_inv: Vec<Mat4>,
+    /// Parent bone index for each bone (`u32::MAX` for roots).
+    parents: Vec<u32>,
+    /// Precomputed topological traversal order so world-matrix composition is O(B).
+    topo_order: Vec<usize>,
+    /// Precomputed parent-local bind-pose matrices (basis-normalised).
+    bind_locals: Vec<Mat4>,
+    /// Precomputed inverses of `bind_locals`, used by additive animation layers.
+    bind_locals_inv: Vec<Mat4>,
 }
 
 impl PuppetMesh {
@@ -86,48 +94,189 @@ impl PuppetMesh {
     /// scenes, e.g. a `breathing` + `eyes` body rig).  Falls back to the
     /// rest mesh when no layer resolves.
     pub fn skinned_vertices(&self, animations: &[PuppetAnimation], time: f32) -> Vec<Vertex> {
-        let mdl = &self.mdl;
-        let bones = &mdl.bones.bones;
-        if bones.is_empty() {
+        if self.mdl.bones.bones.is_empty() {
             return self.vertices.clone();
         }
+        let mut locals = Vec::new();
+        let mut world = Vec::new();
+        let mut skin_mats = Vec::new();
+        let mut out_verts = Vec::new();
+        let mut out_sockets = Vec::new();
+        self.skin_pose_into(
+            animations,
+            time,
+            Mat4::IDENTITY,
+            0.0,
+            false,
+            &mut locals,
+            &mut world,
+            &mut skin_mats,
+            &mut out_verts,
+            &mut out_sockets,
+        );
+        out_verts
+    }
 
-        let locals = self.animated_locals(animations, time);
-        let parents: Vec<u32> = bones.iter().map(|b| b.parent_index).collect();
-        let world = compose_world(&parents, &locals);
-
-        mdl.data
+    /// Build static vertex attributes (rest position, scaled UV, bone indices,
+    /// and weights) for GPU vertex-shader skinning.
+    pub fn skinned_gpu_vertices(&self) -> Vec<SkinnedVertex> {
+        self.mdl
+            .data
             .records
             .iter()
-            .map(|cp| {
-                let p = Vec3::new(cp.pos_x, cp.pos_y, cp.pos_z);
-                let mut out = Vec3::ZERO;
-                let mut total = 0.0f32;
-                for slot in 0..4 {
-                    let weight = cp.weights[slot];
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    let bone = cp.bones[slot] as usize;
-                    if bone >= world.len() || bone >= self.bind_world_inv.len() {
-                        continue;
-                    }
-                    let skin = world[bone] * self.bind_world_inv[bone];
+            .map(|cp| SkinnedVertex {
+                pos: [cp.pos_x, cp.pos_y, cp.pos_z],
+                uv: [cp.tex_u * self.uv_scale.x, cp.tex_v * self.uv_scale.y],
+                bones: [
+                    cp.bones[0] as u32,
+                    cp.bones[1] as u32,
+                    cp.bones[2] as u32,
+                    cp.bones[3] as u32,
+                ],
+                weights: cp.weights,
+            })
+            .collect()
+    }
+
+    /// Evaluate the animated skeleton once, filling `out_skin_mats` with
+    /// `model * world[b] * bind_world_inv[b]` for GPU vertex-shader skinning
+    /// and, when `need_attachments` is true, socket matrices into
+    /// `out_attachments`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_bone_matrices_into(
+        &self,
+        animations: &[PuppetAnimation],
+        time: f32,
+        model: Mat4,
+        need_attachments: bool,
+        scratch_locals: &mut Vec<Mat4>,
+        scratch_world: &mut Vec<Mat4>,
+        out_skin_mats: &mut Vec<Mat4>,
+        out_attachments: &mut Vec<(String, Mat4)>,
+    ) {
+        let mdl = &self.mdl;
+        out_attachments.clear();
+        out_skin_mats.clear();
+
+        if mdl.bones.bones.is_empty() {
+            out_skin_mats.push(model);
+            return;
+        }
+
+        self.animated_locals_into(animations, time, scratch_locals);
+        self.compose_world_into(scratch_locals, scratch_world);
+
+        let skin_count = scratch_world.len().min(self.bind_world_inv.len());
+        out_skin_mats.reserve(skin_count);
+        for bone in 0..skin_count {
+            out_skin_mats.push(model * scratch_world[bone] * self.bind_world_inv[bone]);
+        }
+
+        if need_attachments {
+            for entry in &mdl.attachments.entries {
+                if let Some(&bone) = scratch_world.get(entry.bone_index as usize) {
+                    out_attachments.push((
+                        entry.name.clone(),
+                        bone * Mat4::from_cols_array(&entry.transform),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Evaluate the animated pose once, writing world-space skinned vertices
+    /// (with `z_bias` applied) directly into `out_verts` and, when
+    /// `need_attachments` is true, socket matrices into `out_attachments`.
+    ///
+    /// All caller-provided buffers are cleared and reused across frames so
+    /// per-frame skinning performs zero heap allocations once warmed up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn skin_pose_into(
+        &self,
+        animations: &[PuppetAnimation],
+        time: f32,
+        model: Mat4,
+        z_bias: f32,
+        need_attachments: bool,
+        scratch_locals: &mut Vec<Mat4>,
+        scratch_world: &mut Vec<Mat4>,
+        scratch_skin: &mut Vec<Mat4>,
+        out_verts: &mut Vec<Vertex>,
+        out_attachments: &mut Vec<(String, Mat4)>,
+    ) {
+        let mdl = &self.mdl;
+        let num_bones = mdl.bones.bones.len();
+        out_attachments.clear();
+        out_verts.clear();
+
+        if num_bones == 0 {
+            if model == Mat4::IDENTITY && z_bias == 0.0 {
+                out_verts.extend_from_slice(&self.vertices);
+            } else {
+                out_verts.reserve(self.vertices.len());
+                for v in &self.vertices {
+                    let w = model.transform_point3(Vec3::from_array(v.pos));
+                    out_verts.push(Vertex {
+                        pos: [w.x, w.y, w.z + z_bias],
+                        uv: v.uv,
+                    });
+                }
+            }
+            return;
+        }
+
+        self.animated_locals_into(animations, time, scratch_locals);
+        self.compose_world_into(scratch_locals, scratch_world);
+
+        // Precompute model * world[b] * bind_world_inv[b] once per bone instead
+        // of inside the per-vertex 4-slot loop.
+        let skin_count = scratch_world.len().min(self.bind_world_inv.len());
+        scratch_skin.clear();
+        scratch_skin.reserve(skin_count);
+        for bone in 0..skin_count {
+            scratch_skin.push(model * scratch_world[bone] * self.bind_world_inv[bone]);
+        }
+
+        let is_identity_post = model == Mat4::IDENTITY && z_bias == 0.0;
+        out_verts.reserve(mdl.data.records.len());
+        for cp in &mdl.data.records {
+            let p = Vec3::new(cp.pos_x, cp.pos_y, cp.pos_z);
+            let mut out = Vec3::ZERO;
+            let mut total = 0.0f32;
+            for slot in 0..4 {
+                let weight = cp.weights[slot];
+                if weight == 0.0 {
+                    continue;
+                }
+                let bone = cp.bones[slot] as usize;
+                if let Some(skin) = scratch_skin.get(bone) {
                     out += skin.transform_point3(p) * weight;
                     total += weight;
                 }
-                if total <= 0.0 {
-                    out = p;
+            }
+            if total <= 0.0 {
+                out = if is_identity_post {
+                    p
+                } else {
+                    model.transform_point3(p)
+                };
+            }
+            out_verts.push(Vertex {
+                pos: [out.x, out.y, out.z + z_bias],
+                uv: [cp.tex_u * self.uv_scale.x, cp.tex_v * self.uv_scale.y],
+            });
+        }
+
+        if need_attachments {
+            for entry in &mdl.attachments.entries {
+                if let Some(&bone) = scratch_world.get(entry.bone_index as usize) {
+                    out_attachments.push((
+                        entry.name.clone(),
+                        bone * Mat4::from_cols_array(&entry.transform),
+                    ));
                 }
-                Vertex {
-                    pos: [out.x, out.y, out.z],
-                    uv: [
-                        cp.tex_u * self.uv_scale.x,
-                        cp.tex_v * self.uv_scale.y,
-                    ],
-                }
-            })
-            .collect()
+            }
+        }
     }
 
     /// Rest-pose world matrix of the named MDAT attachment socket, in the
@@ -140,10 +289,8 @@ impl PuppetMesh {
             .entries
             .iter()
             .find(|e| e.name == name)?;
-        let bones = &self.mdl.bones.bones;
-        let parents: Vec<u32> = bones.iter().map(|b| b.parent_index).collect();
-        let locals: Vec<Mat4> = bones.iter().map(|b| bone_matrix(&b.matrix)).collect();
-        let world = compose_world(&parents, &locals);
+        let mut world = Vec::new();
+        self.compose_world_into(&self.bind_locals, &mut world);
         let bone = *world.get(entry.bone_index as usize)?;
         Some(bone * Mat4::from_cols_array(&entry.transform))
     }
@@ -159,14 +306,14 @@ impl PuppetMesh {
         animations: &[PuppetAnimation],
         time: f32,
     ) -> Vec<(String, Mat4)> {
-        let bones = &self.mdl.bones.bones;
-        if bones.is_empty() {
+        if self.mdl.bones.bones.is_empty() {
             return Vec::new();
         }
 
-        let locals = self.animated_locals(animations, time);
-        let parents: Vec<u32> = bones.iter().map(|b| b.parent_index).collect();
-        let world = compose_world(&parents, &locals);
+        let mut locals = Vec::new();
+        let mut world = Vec::new();
+        self.animated_locals_into(animations, time, &mut locals);
+        self.compose_world_into(&locals, &mut world);
 
         self.mdl
             .attachments
@@ -174,57 +321,85 @@ impl PuppetMesh {
             .iter()
             .filter_map(|entry| {
                 let bone = world.get(entry.bone_index as usize).copied()?;
-                Some((entry.name.clone(), bone * Mat4::from_cols_array(&entry.transform)))
+                Some((
+                    entry.name.clone(),
+                    bone * Mat4::from_cols_array(&entry.transform),
+                ))
             })
             .collect()
     }
 
-    /// The per-bone parent-local matrices of the current pose.
+    /// Compose per-bone parent-local matrices into world matrices in O(B)
+    /// using the precomputed topological bone order.
+    fn compose_world_into(&self, locals: &[Mat4], world: &mut Vec<Mat4>) {
+        let n = locals.len();
+        world.clear();
+        world.resize(n, Mat4::IDENTITY);
+        for &i in &self.topo_order {
+            if i >= n {
+                continue;
+            }
+            let parent = self.parents.get(i).copied().unwrap_or(u32::MAX);
+            world[i] = if parent != u32::MAX && (parent as usize) < n {
+                world[parent as usize] * locals[i]
+            } else {
+                locals[i]
+            };
+        }
+    }
+
+    /// Fill `locals` with the per-bone parent-local matrices of the current pose.
     ///
     /// Starts from the bind pose; non-additive animation layers replace it,
     /// additive layers accumulate their `bind⁻¹ * clip` delta on top (as
     /// observed in Wallpaper Engine scenes, e.g. a `breathing` + `eyes` body
     /// rig).
-    fn animated_locals(&self, animations: &[PuppetAnimation], time: f32) -> Vec<Mat4> {
+    fn animated_locals_into(
+        &self,
+        animations: &[PuppetAnimation],
+        time: f32,
+        locals: &mut Vec<Mat4>,
+    ) {
         let mdl = &self.mdl;
-        let bones = &mdl.bones.bones;
 
-        // Sample every requested layer into per-bone parent-local matrices.
-        let sampled: Vec<(Vec<Mat4>, f32, bool)> = animations
-            .iter()
-            .filter_map(|anim| {
-                let clip = mdl.animation.clips.get(anim.clip_index)?;
-                let locals = clip
-                    .tracks
-                    .iter()
-                    .map(|track| sample_track(track, clip, time * anim.rate))
-                    .collect();
-                Some((locals, anim.blend, anim.additive))
-            })
-            .collect();
+        // Start from the precomputed bind pose.
+        locals.clear();
+        locals.extend_from_slice(&self.bind_locals);
 
-        // Start from the bind pose; replace layers overwrite it, additive
-        // layers accumulate on top.
-        let mut locals: Vec<Mat4> = bones.iter().map(|b| bone_matrix(&b.matrix)).collect();
-        for (sampled_locals, _, additive) in &sampled {
-            if !*additive {
-                locals = sampled_locals.clone();
-            }
-        }
-        for (sampled_locals, blend, additive) in &sampled {
-            if !*additive {
+        // Apply non-additive (replace) layers directly into `locals`.
+        for anim in animations {
+            if anim.additive {
                 continue;
             }
+            let Some(clip) = mdl.animation.clips.get(anim.clip_index) else {
+                continue;
+            };
+            let t = time * anim.rate;
+            locals.clear();
+            locals.reserve(clip.tracks.len());
+            for track in &clip.tracks {
+                locals.push(sample_track(track, clip, t));
+            }
+        }
+
+        // Accumulate additive layers on top using precomputed `bind_locals_inv`.
+        for anim in animations {
+            if !anim.additive {
+                continue;
+            }
+            let Some(clip) = mdl.animation.clips.get(anim.clip_index) else {
+                continue;
+            };
+            let t = time * anim.rate;
             for (bone, local) in locals.iter_mut().enumerate() {
-                if let Some(sampled_local) = sampled_locals.get(bone) {
-                    let bind = bone_matrix(&bones[bone].matrix);
-                    let delta = scale_delta(bind.inverse() * *sampled_local, *blend);
+                if let Some(track) = clip.tracks.get(bone) {
+                    let sampled_local = sample_track(track, clip, t);
+                    let bind_inv = self.bind_locals_inv[bone];
+                    let delta = scale_delta(bind_inv * sampled_local, anim.blend);
                     *local *= delta;
                 }
             }
         }
-
-        locals
     }
 }
 
@@ -284,7 +459,16 @@ pub fn extract_mesh(mdl: Rc<MdlFile>, uv_scale: Vec2) -> Option<PuppetMesh> {
         .flat_map(|t| [t.a as u32, t.b as u32, t.c as u32])
         .collect();
 
-    let bind_world_inv = build_bind_world_inv(&mdl.bones.bones);
+    let parents: Vec<u32> = mdl.bones.bones.iter().map(|b| b.parent_index).collect();
+    let bind_locals: Vec<Mat4> = mdl
+        .bones
+        .bones
+        .iter()
+        .map(|b| bone_matrix(&b.matrix))
+        .collect();
+    let bind_locals_inv: Vec<Mat4> = bind_locals.iter().map(|m| m.inverse()).collect();
+    let topo_order = build_topo_order(&parents);
+    let bind_world_inv = build_bind_world_inv(&parents, &topo_order, &bind_locals);
 
     Some(PuppetMesh {
         mdl,
@@ -292,6 +476,10 @@ pub fn extract_mesh(mdl: Rc<MdlFile>, uv_scale: Vec2) -> Option<PuppetMesh> {
         indices,
         bind_world_inv,
         uv_scale,
+        parents,
+        topo_order,
+        bind_locals,
+        bind_locals_inv,
     })
 }
 
@@ -349,40 +537,50 @@ fn normalise_basis(m: Mat4) -> Mat4 {
     Mat4::from_cols_array(&cols)
 }
 
-/// Inverse of every bone's bind-pose world matrix.
-fn build_bind_world_inv(bones: &[BoneEntry]) -> Vec<Mat4> {
-    let parents: Vec<u32> = bones.iter().map(|b| b.parent_index).collect();
-    let locals: Vec<Mat4> = bones.iter().map(|b| bone_matrix(&b.matrix)).collect();
-    compose_world(&parents, &locals)
-        .into_iter()
-        .map(|m| m.inverse())
-        .collect()
-}
-
-/// Compose per-bone parent-local matrices into world matrices.
-///
-/// `locals[i]` is bone `i`'s transform relative to `parents[i]`.  Bones may
-/// be listed in any order; the loop resolves parents before children.
-fn compose_world(parents: &[u32], locals: &[Mat4]) -> Vec<Mat4> {
-    let n = locals.len();
-    let mut world = vec![Mat4::IDENTITY; n];
+/// Precompute a topological traversal order (parents before children) for `parents`.
+fn build_topo_order(parents: &[u32]) -> Vec<usize> {
+    let n = parents.len();
+    let mut order = Vec::with_capacity(n);
     let mut done = vec![false; n];
     for _ in 0..n {
+        let mut progressed = false;
         for i in 0..n {
             if done[i] {
                 continue;
             }
-            let parent = parents.get(i).copied().unwrap_or(u32::MAX);
-            if parent == u32::MAX {
-                world[i] = locals[i];
+            let parent = parents[i];
+            let ready = parent == u32::MAX || parent as usize >= n || done[parent as usize];
+            if ready {
                 done[i] = true;
-            } else if (parent as usize) < n && done[parent as usize] {
-                world[i] = world[parent as usize] * locals[i];
-                done[i] = true;
+                order.push(i);
+                progressed = true;
             }
         }
+        if !progressed {
+            for (i, is_done) in done.iter().enumerate() {
+                if !is_done {
+                    order.push(i);
+                }
+            }
+            break;
+        }
     }
-    world
+    order
+}
+
+/// Inverse of every bone's bind-pose world matrix.
+fn build_bind_world_inv(parents: &[u32], topo_order: &[usize], locals: &[Mat4]) -> Vec<Mat4> {
+    let n = locals.len();
+    let mut world = vec![Mat4::IDENTITY; n];
+    for &i in topo_order {
+        let parent = parents.get(i).copied().unwrap_or(u32::MAX);
+        world[i] = if parent != u32::MAX && (parent as usize) < n {
+            world[parent as usize] * locals[i]
+        } else {
+            locals[i]
+        };
+    }
+    world.into_iter().map(|m| m.inverse()).collect()
 }
 
 /// Sample one bone's animation track at `time` (already rate-scaled).

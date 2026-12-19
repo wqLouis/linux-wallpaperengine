@@ -265,7 +265,7 @@ impl MipChainGenerator {
         });
         let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("mipgen.layout"),
-            bind_group_layouts: &[&self.bind_group_layout],
+            bind_group_layouts: &[Some(&self.bind_group_layout)],
             immediate_size: 0,
         });
 

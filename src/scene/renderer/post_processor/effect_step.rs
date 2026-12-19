@@ -28,7 +28,7 @@ pub struct EffectStep {
     #[allow(dead_code)]
     pub compute_pipeline: Option<ComputePipeline>,
     pub bindgroup: EffectBindGroup,
-    pub pipedata: EffectPipelineData,
+    pub pipedata: Rc<EffectPipelineData>,
     pub bind_inputs: Vec<(String, u32)>,
     pub target: Option<String>,
     /// Cached intermediate bind groups for ping-pong rendering.
@@ -189,10 +189,7 @@ fn build_step(
             scene_pass.combos.as_ref(),
             pipelines,
         )?;
-        let pd = pipelines
-            .values()
-            .find(|d| Rc::ptr_eq(&d.pipeline, &p))?
-            .clone();
+        let pd = Rc::clone(pipelines.values().find(|d| Rc::ptr_eq(&d.pipeline, &p))?);
         let bi: Vec<(String, u32)> = dp.bind.iter().map(|b| (b.name.clone(), b.index)).collect();
         (p.as_ref().clone(), pd, bi, dp.target.clone())
     } else {
@@ -204,10 +201,7 @@ fn build_step(
             scene_pass.combos.as_ref(),
             pipelines,
         )?;
-        let pd = pipelines
-            .values()
-            .find(|d| Rc::ptr_eq(&d.pipeline, &p))?
-            .clone();
+        let pd = Rc::clone(pipelines.values().find(|d| Rc::ptr_eq(&d.pipeline, &p))?);
         (
             p.as_ref().clone(),
             pd,

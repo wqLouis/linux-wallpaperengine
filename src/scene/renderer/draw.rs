@@ -113,17 +113,22 @@ pub struct AttachmentState {
     pub vertex_offset: u32,
 }
 
-/// Everything needed to re-skin one puppet object every frame.
+/// Byte offset of the bone matrix array inside `BoneUniforms` (`model` + `z_bias`).
+const BONE_MATRICES_OFFSET: BufferAddress = 80;
+
+/// Everything needed to GPU-skin one animated puppet object every frame.
 ///
-/// The rest mesh and index buffer already live in the shared GPU buffers;
-/// only the vertex positions are rewritten by
-/// [`update_animated_meshes`].
+/// The static skinned vertices and indices live in dedicated GPU buffers,
+/// and only the bone matrices in `bone_buffer` are rewritten each frame.
 pub struct SkinningState {
     pub mesh: PuppetMesh,
     pub animations: Vec<PuppetAnimation>,
-    /// First vertex of this object's range in the shared vertex buffer.
-    pub vertex_offset: u32,
     pub model: glam::Mat4,
+    pub vertex_buffer: Buffer,
+    pub index_buffer: Buffer,
+    pub index_count: u32,
+    pub bone_buffer: Buffer,
+    pub bone_bindgroup: BindGroup,
 }
 
 /// Context for building the draw queue and its effect pipelines.
@@ -137,6 +142,18 @@ pub struct DrawContext<'a> {
     /// mode.  The videos are played back at that rate: the frames that
     /// are never shown are then not decoded at all.
     pub target_fps: Option<u32>,
+    /// Bind group layout for per-puppet GPU skinning bone matrices (`@group(2)`).
+    pub bone_bgl: &'a BindGroupLayout,
+}
+
+/// Reusable scratch buffers for per-frame puppet bone matrix evaluation.
+#[derive(Default)]
+pub struct SkinningScratch {
+    locals: Vec<glam::Mat4>,
+    world: Vec<glam::Mat4>,
+    skin_mats: Vec<glam::Mat4>,
+    skin_cols: Vec<[f32; 16]>,
+    sockets: Vec<Vec<(String, glam::Mat4)>>,
 }
 
 pub struct DrawQueue {
@@ -144,11 +161,21 @@ pub struct DrawQueue {
     #[allow(dead_code)]
     pub render_pipelines: PipelineMap,
     pub image_pipeline: RenderPipeline,
+    /// GPU vertex-shader skinning pipeline for animated puppet meshes.
+    pub skinned_pipeline: Option<RenderPipeline>,
     /// Additive (`One / One`) blend pipeline used only for the
     /// intermediate source -> ping-pong copy. Kept separate from
     /// `image_pipeline` so the final pass keeps the correct
     /// straight-alpha blend for non-effect objects.
     pub copy_pipeline: RenderPipeline,
+    /// Whether any object in the queue has intermediate post-process passes.
+    pub has_intermediates: bool,
+    /// Whether any object in the queue is an animated puppet mesh.
+    pub has_puppets: bool,
+    /// Per-object flag indicating whether another object attaches to one of its sockets.
+    has_attached_children: Vec<bool>,
+    /// Reusable scratch storage for `update_animated_meshes`.
+    skinning_scratch: RefCell<SkinningScratch>,
     /// The conversion of the YUV planes of a video into RGBA.
     ///
     /// It is `None` when the shader of the conversion could not be
@@ -163,6 +190,7 @@ impl DrawQueue {
         texture_objects: Vec<TextureObject>,
         image_pipeline: RenderPipeline,
         copy_pipeline: RenderPipeline,
+        skinned_pipeline: Option<RenderPipeline>,
     ) -> Self {
         let mut render_pipelines = new_map();
 
@@ -181,19 +209,29 @@ impl DrawQueue {
         }
 
         // Resolve the attachment parents now that every object has an index.
+        let mut has_attached_children = vec![false; draw_objects.len()];
         for obj in draw_objects.iter_mut() {
             if let Some(att) = &mut obj.attachment
                 && let Some(&index) = id_to_index.get(&att.parent_id)
             {
                 att.parent = index;
+                has_attached_children[index] = true;
             }
         }
+
+        let has_intermediates = draw_objects.iter().any(|o| o.intermediates.is_some());
+        let has_puppets = draw_objects.iter().any(|o| o.skinning.is_some());
 
         Self {
             queue: Rc::new(draw_objects),
             render_pipelines,
             image_pipeline,
+            skinned_pipeline,
             copy_pipeline,
+            has_intermediates,
+            has_puppets,
+            has_attached_children,
+            skinning_scratch: RefCell::new(SkinningScratch::default()),
             yuv,
         }
     }
@@ -255,13 +293,7 @@ impl DrawObject {
         let mut intermediates = if has_steps {
             let max_w = tex_w.max(post_process.blank_texture.width());
             let max_h = tex_h.max(post_process.blank_texture.height());
-            Some(PingPongTextures::new(
-                device,
-                queue,
-                post_process,
-                max_w,
-                max_h,
-            ))
+            Some(PingPongTextures::new(device, post_process, max_w, max_h))
         } else {
             None
         };
@@ -313,11 +345,61 @@ impl DrawObject {
             let skinning = if texture_object.animations.is_empty() {
                 None
             } else {
+                let gpu_verts = mesh.skinned_gpu_vertices();
+                let v_bytes = bytemuck::cast_slice(&gpu_verts);
+                let vertex_buffer = device.create_buffer(&BufferDescriptor {
+                    label: Some("puppet.verts"),
+                    size: v_bytes.len() as BufferAddress,
+                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&vertex_buffer, 0, v_bytes);
+
+                let i_bytes = bytemuck::cast_slice(&mesh.indices);
+                let index_buffer = device.create_buffer(&BufferDescriptor {
+                    label: Some("puppet.indices"),
+                    size: i_bytes.len() as BufferAddress,
+                    usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&index_buffer, 0, i_bytes);
+
+                let bone_count = mesh.bind_world_inv.len().max(1);
+                let bone_buffer = device.create_buffer(&BufferDescriptor {
+                    label: Some("puppet.bones"),
+                    size: BONE_MATRICES_OFFSET + (bone_count * 64) as BufferAddress,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let z_bias = [crate::scene::renderer::buffer::Z_BIAS, 0.0f32, 0.0, 0.0];
+                let model_cols = texture_object.model.to_cols_array();
+                queue.write_buffer(&bone_buffer, 0, bytemuck::bytes_of(&model_cols));
+                queue.write_buffer(&bone_buffer, 64, bytemuck::bytes_of(&z_bias));
+                let init_bones = vec![model_cols; bone_count];
+                queue.write_buffer(
+                    &bone_buffer,
+                    BONE_MATRICES_OFFSET,
+                    bytemuck::cast_slice(&init_bones),
+                );
+
+                let bone_bindgroup = device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("puppet.bone_bg"),
+                    layout: ctx.bone_bgl,
+                    entries: &[BindGroupEntry {
+                        binding: 0,
+                        resource: bone_buffer.as_entire_binding(),
+                    }],
+                });
+
                 Some(SkinningState {
+                    index_count: mesh.indices.len() as u32,
                     mesh,
                     animations: texture_object.animations,
-                    vertex_offset,
                     model: texture_object.model,
+                    vertex_buffer,
+                    index_buffer,
+                    bone_buffer,
+                    bone_bindgroup,
                 })
             };
             (range, skinning)
@@ -973,8 +1055,8 @@ fn loop_time(duration: f64, elapsed: f32) -> f64 {
     }
 }
 
-/// CPU-skin every animated puppet and rewrite its vertex range in the
-/// shared buffer.
+/// Evaluate bone matrices for every animated puppet and upload only the
+/// compact bone matrix buffer (GPU vertex-shader skinning).
 ///
 /// Called once per frame before the render pass.  `elapsed` is the global
 /// wall-clock time in seconds; each object scales it by its own playback
@@ -985,22 +1067,48 @@ pub fn update_animated_meshes(
     draw_queue: &DrawQueue,
     elapsed: f32,
 ) {
-    // The animated bone sockets of every puppet, indexed like the draw
-    // queue.  `None` for objects that are not animated puppets.
-    let mut sockets: Vec<Vec<(String, glam::Mat4)>> = vec![Vec::new(); draw_queue.queue.len()];
+    if !draw_queue.has_puppets {
+        return;
+    }
+
+    let mut scratch = draw_queue.skinning_scratch.borrow_mut();
+    let SkinningScratch {
+        locals,
+        world,
+        skin_mats,
+        skin_cols,
+        sockets,
+    } = &mut *scratch;
+    if sockets.len() < draw_queue.queue.len() {
+        sockets.resize_with(draw_queue.queue.len(), Vec::new);
+    }
 
     for (index, draw_object) in draw_queue.queue.iter().enumerate() {
         let Some(skinning) = &draw_object.skinning else {
             continue;
         };
-        let vertices = skinning
-            .mesh
-            .skinned_vertices(&skinning.animations, elapsed);
-        buffers.update_mesh(queue, skinning.vertex_offset, &vertices, skinning.model);
-
-        sockets[index] = skinning
-            .mesh
-            .animated_attachment_worlds(&skinning.animations, elapsed);
+        let need_attachments = draw_queue
+            .has_attached_children
+            .get(index)
+            .copied()
+            .unwrap_or(false);
+        skinning.mesh.compute_bone_matrices_into(
+            &skinning.animations,
+            elapsed,
+            skinning.model,
+            need_attachments,
+            locals,
+            world,
+            skin_mats,
+            &mut sockets[index],
+        );
+        skin_cols.clear();
+        skin_cols.extend(skin_mats.iter().map(glam::Mat4::to_cols_array));
+        queue.write_buffer(
+            &skinning.bone_buffer,
+            BONE_MATRICES_OFFSET,
+            bytemuck::cast_slice(skin_cols),
+        );
     }
 
     // Objects attached to a bone socket follow the puppet's bones.

@@ -4,33 +4,32 @@
 //! one, write to the other, then swap. Also provides NDC vertex/index
 //! buffers for rendering full-screen quads in effect passes.
 
+use std::cell::Cell;
+
 use wgpu::*;
 
 use super::post_process::PostProcess;
-use super::vertex::{NDC_VERTICES, Vertex};
 
 pub struct PingPongTextures {
     pub tex_a: Texture,
     pub tex_b: Texture,
     pub view_a: TextureView,
     pub view_b: TextureView,
-    pub ndc_vbuf: Buffer,
-    pub ndc_ibuf: Buffer,
     pub width: u32,
     pub height: u32,
     /// Cached bind group for the final render pass (source = view_a).
     /// Created once during setup to avoid per-frame bind group allocation.
     pub cached_final_bg_a: Option<BindGroup>,
+    /// Cached bind group for the final render pass (source = view_b).
+    /// Avoids an extra copy pass and bind group allocation when an odd
+    /// number of ping-pong steps leaves the final result in view_b.
+    pub cached_final_bg_b: Option<BindGroup>,
+    /// Whether the most recent intermediate pass left its output in view_a.
+    pub final_is_a: Cell<bool>,
 }
 
 impl PingPongTextures {
-    pub fn new(
-        device: &Device,
-        queue: &Queue,
-        _post_process: &PostProcess,
-        width: u32,
-        height: u32,
-    ) -> Self {
+    pub fn new(device: &Device, _post_process: &PostProcess, width: u32, height: u32) -> Self {
         let make_tex = |device: &Device| {
             device.create_texture(&TextureDescriptor {
                 label: None,
@@ -53,36 +52,20 @@ impl PingPongTextures {
         let view_a = tex_a.create_view(&Default::default());
         let view_b = tex_b.create_view(&Default::default());
 
-        let ndc_vbuf = device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: std::mem::size_of::<Vertex>() as u64 * 4,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&ndc_vbuf, 0, bytemuck::bytes_of(&NDC_VERTICES));
-
-        let ndc_ibuf = device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: std::mem::size_of::<u32>() as u64 * 6,
-            usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&ndc_ibuf, 0, bytemuck::bytes_of(&[0u32, 2, 1, 0, 3, 2]));
-
         Self {
             tex_a,
             tex_b,
             view_a,
             view_b,
-            ndc_vbuf,
-            ndc_ibuf,
             width,
             height,
             cached_final_bg_a: None,
+            cached_final_bg_b: None,
+            final_is_a: Cell::new(true),
         }
     }
 
-    /// Populate the cached final-pass bind group (source = view_a).
+    /// Populate the cached final-pass bind groups (source = view_a and view_b).
     /// Must be called after construction and before the first frame.
     pub fn cache_final_bindgroup(
         &mut self,
@@ -91,6 +74,7 @@ impl PingPongTextures {
         sampler: &Sampler,
     ) {
         self.cached_final_bg_a = Some(self.make_bindgroup(device, layout, sampler, &self.view_a));
+        self.cached_final_bg_b = Some(self.make_bindgroup(device, layout, sampler, &self.view_b));
     }
 
     /// Create a bind group from the given view (used for both final and intermediate passes).

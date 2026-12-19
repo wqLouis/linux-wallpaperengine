@@ -62,7 +62,7 @@ impl AppSurface {
             InitAppSurface::Raw((raw_display_handle, raw_window_handle)) => {
                 let wgpu_surface: Surface<'_> = unsafe {
                     instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
-                        raw_display_handle,
+                        raw_display_handle: Some(raw_display_handle),
                         raw_window_handle,
                     })
                 }?;

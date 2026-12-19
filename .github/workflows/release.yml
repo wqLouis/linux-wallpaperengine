@@ -1,0 +1,399 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override (e.g. 0.1.0); defaults to tag or Cargo.toml version"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (deb, rpm, AppImage, raw)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            clang \
+            libclang-dev \
+            libasound2-dev \
+            libfontconfig-dev \
+            libxkbcommon-dev \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libswresample-dev \
+            dpkg \
+            rpm \
+            squashfs-tools \
+            file \
+            curl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            RAW_VERSION="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VER="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            RAW_VERSION="${BASE_VER}-dev.${SHORT_SHA}"
+          fi
+          DEB_VERSION="${RAW_VERSION#v}"
+          # RPM version cannot contain hyphens; replace '-' with '~'
+          RPM_VERSION="${DEB_VERSION//-/\~}"
+          echo "version=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "rpm_version=${RPM_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Building version: ${DEB_VERSION} (RPM: ${RPM_VERSION})"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package raw native binaries and tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cp target/release/lwe-cli dist/lwe-cli-linux-x86_64
+          cp target/release/lwe-gui dist/lwe-gui-linux-x86_64
+          chmod 755 dist/lwe-cli-linux-x86_64 dist/lwe-gui-linux-x86_64
+
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          install -Dm755 target/release/lwe-cli "${STAGE}/cli/lwe-cli"
+          cp LICENSE README.md "${STAGE}/cli/"
+          tar -C "${STAGE}/cli" -czf dist/lwe-cli-linux-x86_64.tar.gz .
+
+          install -Dm755 target/release/lwe-gui "${STAGE}/gui/lwe-gui"
+          install -Dm644 packaging/linux/lwe-gui.desktop "${STAGE}/gui/lwe-gui.desktop"
+          install -Dm644 packaging/linux/lwe-gui.svg "${STAGE}/gui/lwe-gui.svg"
+          cp LICENSE README.md "${STAGE}/gui/"
+          tar -C "${STAGE}/gui" -czf dist/lwe-gui-linux-x86_64.tar.gz .
+
+      - name: Package .deb artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          DEB_ROOT="$(mktemp -d)"
+          trap 'rm -rf "${DEB_ROOT}"' EXIT
+
+          # ── CLI .deb ──────────────────────────────────────────────
+          CLI_DIR="${DEB_ROOT}/linux-wallpaper-engine-cli"
+          install -Dm755 target/release/lwe-cli "${CLI_DIR}/usr/bin/lwe-cli"
+          mkdir -p "${CLI_DIR}/DEBIAN"
+          cat > "${CLI_DIR}/DEBIAN/control" <<EOF
+          Package: linux-wallpaper-engine-cli
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: wqLouis <https://github.com/wqLouis/linux-wallpaperengine>
+          Depends: libc6, libasound2t64 | libasound2, libvulkan1 | mesa-vulkan-drivers
+          Description: Yet another Linux Wallpaper Engine (CLI)
+           Wallpaper Engine renderer for Linux written in Rust and wgpu.
+          EOF
+          dpkg-deb --build --root-owner-group "${CLI_DIR}" \
+            "dist/linux-wallpaper-engine-cli_${VERSION}_amd64.deb"
+
+          # ── GUI .deb ──────────────────────────────────────────────
+          GUI_DIR="${DEB_ROOT}/linux-wallpaper-engine-gui"
+          install -Dm755 target/release/lwe-gui "${GUI_DIR}/usr/bin/lwe-gui"
+          install -Dm644 packaging/linux/lwe-gui.desktop \
+            "${GUI_DIR}/usr/share/applications/lwe-gui.desktop"
+          install -Dm644 packaging/linux/lwe-gui.svg \
+            "${GUI_DIR}/usr/share/icons/hicolor/scalable/apps/lwe-gui.svg"
+          mkdir -p "${GUI_DIR}/DEBIAN"
+          cat > "${GUI_DIR}/DEBIAN/control" <<EOF
+          Package: linux-wallpaper-engine-gui
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: wqLouis <https://github.com/wqLouis/linux-wallpaperengine>
+          Depends: libc6, libasound2t64 | libasound2, libfontconfig1, libxkbcommon0, libvulkan1 | mesa-vulkan-drivers
+          Description: Yet another Linux Wallpaper Engine (GUI)
+           Native system-tray graphical interface for Linux Wallpaper Engine.
+          EOF
+          dpkg-deb --build --root-owner-group "${GUI_DIR}" \
+            "dist/linux-wallpaper-engine-gui_${VERSION}_amd64.deb"
+
+      - name: Package .rpm artifacts
+        env:
+          RPM_VERSION: ${{ steps.version.outputs.rpm_version }}
+        run: |
+          set -euo pipefail
+          RPM_TOP="$(mktemp -d)"
+          trap 'rm -rf "${RPM_TOP}"' EXIT
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+
+          # ── CLI .rpm ──────────────────────────────────────────────
+          cat > "${RPM_TOP}/SPECS/lwe-cli.spec" <<EOF
+          Name:           linux-wallpaper-engine-cli
+          Version:        ${RPM_VERSION}
+          Release:        1
+          Summary:        Yet another Linux Wallpaper Engine (CLI)
+          License:        GPL-3.0-only
+          URL:            https://github.com/wqLouis/linux-wallpaperengine
+          BuildArch:      x86_64
+          Requires:       alsa-lib, vulkan-loader
+          AutoReqProv:    no
+
+          %description
+          Wallpaper Engine renderer for Linux written in Rust and wgpu.
+
+          %install
+          install -Dm755 "${PWD}/target/release/lwe-cli" %{buildroot}/usr/bin/lwe-cli
+
+          %files
+          /usr/bin/lwe-cli
+          EOF
+          rpmbuild --define "_topdir ${RPM_TOP}" -bb "${RPM_TOP}/SPECS/lwe-cli.spec"
+
+          # ── GUI .rpm ──────────────────────────────────────────────
+          cat > "${RPM_TOP}/SPECS/lwe-gui.spec" <<EOF
+          Name:           linux-wallpaper-engine-gui
+          Version:        ${RPM_VERSION}
+          Release:        1
+          Summary:        Yet another Linux Wallpaper Engine (GUI)
+          License:        GPL-3.0-only
+          URL:            https://github.com/wqLouis/linux-wallpaperengine
+          BuildArch:      x86_64
+          Requires:       alsa-lib, fontconfig, libxkbcommon, vulkan-loader
+          AutoReqProv:    no
+
+          %description
+          Native system-tray graphical interface for Linux Wallpaper Engine.
+
+          %install
+          install -Dm755 "${PWD}/target/release/lwe-gui" %{buildroot}/usr/bin/lwe-gui
+          install -Dm644 "${PWD}/packaging/linux/lwe-gui.desktop" %{buildroot}/usr/share/applications/lwe-gui.desktop
+          install -Dm644 "${PWD}/packaging/linux/lwe-gui.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/lwe-gui.svg
+
+          %files
+          /usr/bin/lwe-gui
+          /usr/share/applications/lwe-gui.desktop
+          /usr/share/icons/hicolor/scalable/apps/lwe-gui.svg
+          EOF
+          rpmbuild --define "_topdir ${RPM_TOP}" -bb "${RPM_TOP}/SPECS/lwe-gui.spec"
+
+          cp "${RPM_TOP}"/RPMS/x86_64/*.rpm dist/
+
+      - name: Package .AppImage artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ARCH: x86_64
+        run: |
+          set -euo pipefail
+          APPIMAGE_TOOL="$(mktemp -d)/appimagetool"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o "${APPIMAGE_TOOL}"
+          chmod +x "${APPIMAGE_TOOL}"
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "${WORK}" "$(dirname "${APPIMAGE_TOOL}")"' EXIT
+
+          build_appimage() {
+            local bin_name="$1"
+            local desktop_file="$2"
+            local appdir="${WORK}/${bin_name}.AppDir"
+            mkdir -p "${appdir}/usr/bin"
+            install -Dm755 "target/release/${bin_name}" "${appdir}/usr/bin/${bin_name}"
+            install -Dm644 "${desktop_file}" "${appdir}/${bin_name}.desktop"
+            install -Dm644 "packaging/linux/lwe-gui.svg" "${appdir}/lwe-gui.svg"
+            cat > "${appdir}/AppRun" <<EOF
+          #!/bin/sh
+          HERE="\$(dirname "\$(readlink -f "\$0")")"
+          exec "\${HERE}/usr/bin/${bin_name}" "\$@"
+          EOF
+            chmod 755 "${appdir}/AppRun"
+            "${APPIMAGE_TOOL}" "${appdir}" "dist/${bin_name}-${VERSION}-x86_64.AppImage"
+          }
+
+          build_appimage lwe-cli packaging/linux/lwe-cli.desktop
+          build_appimage lwe-gui packaging/linux/lwe-gui.desktop
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-wallpaper-engine-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }}) — .app, .dmg, raw
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: brew install ffmpeg pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            RAW_VERSION="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VER="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+            SHORT_SHA="$(git rev-parse --short HEAD)"
+            RAW_VERSION="${BASE_VER}-dev.${SHORT_SHA}"
+          fi
+          VERSION="${RAW_VERSION#v}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Building macOS (${{ matrix.arch }}) version: ${VERSION}"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package macOS raw binaries, .app bundle, and .dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # ── Raw native binaries & tarballs ────────────────────────
+          cp target/release/lwe-cli "dist/lwe-cli-macos-${ARCH}"
+          cp target/release/lwe-gui "dist/lwe-gui-macos-${ARCH}"
+          chmod 755 "dist/lwe-cli-macos-${ARCH}" "dist/lwe-gui-macos-${ARCH}"
+
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "${STAGE}"' EXIT
+
+          mkdir -p "${STAGE}/cli" "${STAGE}/gui"
+          cp target/release/lwe-cli "${STAGE}/cli/lwe-cli"
+          cp LICENSE README.md "${STAGE}/cli/"
+          tar -C "${STAGE}/cli" -czf "dist/lwe-cli-macos-${ARCH}.tar.gz" .
+
+          cp target/release/lwe-gui "${STAGE}/gui/lwe-gui"
+          cp LICENSE README.md "${STAGE}/gui/"
+          tar -C "${STAGE}/gui" -czf "dist/lwe-gui-macos-${ARCH}.tar.gz" .
+
+          # ── macOS .app bundle ─────────────────────────────────────
+          APP_DIR="${STAGE}/dmg/Linux Wallpaper Engine.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp target/release/lwe-gui "${APP_DIR}/Contents/MacOS/lwe-gui"
+          cp target/release/lwe-cli "${APP_DIR}/Contents/MacOS/lwe-cli"
+          chmod 755 "${APP_DIR}/Contents/MacOS/lwe-gui" "${APP_DIR}/Contents/MacOS/lwe-cli"
+
+          sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist.in \
+            > "${APP_DIR}/Contents/Info.plist"
+
+          # Ad-hoc sign so Apple Silicon executes the bundle cleanly.
+          codesign --force --deep --sign - "${APP_DIR}"
+
+          ditto -c -k --sequesterRsrc --keepParent \
+            "${APP_DIR}" \
+            "dist/Linux-Wallpaper-Engine-${VERSION}-macos-${ARCH}.app.zip"
+
+          # ── macOS .dmg installer image ────────────────────────────
+          ln -s /Applications "${STAGE}/dmg/Applications"
+          hdiutil create \
+            -volname "Linux Wallpaper Engine" \
+            -srcfolder "${STAGE}/dmg" \
+            -ov -format UDZO \
+            "dist/Linux-Wallpaper-Engine-${VERSION}-macos-${ARCH}.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-wallpaper-engine-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Checksums & Publish Release
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd release-dist && sha256sum ./* > SHA256SUMS.txt)
+          ls -lh release-dist/
+
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: release-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-dist/*
+          generate_release_notes: true

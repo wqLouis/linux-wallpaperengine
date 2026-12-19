@@ -108,7 +108,7 @@ pub fn collect_layout_with_defines(
 ///
 /// The flattened sources are the ones the shader compiler sees, so the
 /// layout and the shader always describe the same branch.
-fn collect_layout_from_flattened(
+pub(super) fn collect_layout_from_flattened(
     vertex: &preprocessor::Flattened,
     fragment: &preprocessor::Flattened,
 ) -> EffectLayout {

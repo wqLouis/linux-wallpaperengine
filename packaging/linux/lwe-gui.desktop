@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Linux Wallpaper Engine
+GenericName=Wallpaper Engine
+Comment=Animated Wallpaper Engine wallpapers for Linux
+Exec=lwe-gui
+Icon=lwe-gui
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false

@@ -17,7 +17,7 @@ use crate::scene::{
         post_process::PostProcess,
         post_processor::context::EffectContext,
         projection::Projection,
-        vertex::Vertex,
+        vertex::{SkinnedVertex, Vertex},
     },
 };
 
@@ -123,6 +123,9 @@ impl WgpuApp {
             total_verts as u64,
         );
 
+        let bone_bgl = create_bone_bindgroup_layout(&self.device);
+        let skinned_pipeline = create_skinned_pipeline(self, &post_process.layout, &bone_bgl);
+
         let mipgen = MipChainGenerator::new(&self.device);
         let draw_ctx = DrawContext {
             effects: EffectContext {
@@ -137,6 +140,7 @@ impl WgpuApp {
             mipgen: &mipgen,
             no_effects: self.no_effects,
             target_fps: self.target_fps,
+            bone_bgl: &bone_bgl,
         };
 
         let draw_queue = DrawQueue::new(
@@ -145,6 +149,7 @@ impl WgpuApp {
             objects.texture,
             pipeline,
             copy_pipeline,
+            skinned_pipeline,
         );
 
         load_audios(&self.audio_stream, objects.audio, &scene);
@@ -277,6 +282,103 @@ fn create_pipelines(
     Some((image, copy))
 }
 
+fn create_bone_bindgroup_layout(device: &Device) -> BindGroupLayout {
+    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("bone.bgl"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn create_skinned_pipeline(
+    app: &WgpuApp,
+    bindgroup_layout: &BindGroupLayout,
+    bone_bgl: &BindGroupLayout,
+) -> Option<RenderPipeline> {
+    let blend = BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent::OVER,
+    };
+
+    let built = error_scope::validation_scope(&app.device, || {
+        let shader = app.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("skinned_image.shader"),
+            source: ShaderSource::Wgsl(include_str!("./shader/skinned_image.wgsl").into()),
+        });
+
+        let pipeline_layout = app
+            .device
+            .create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("skinned_image.layout"),
+                bind_group_layouts: &[
+                    Some(bindgroup_layout),
+                    Some(&app.projection_bindgroup.projection_layout),
+                    Some(bone_bgl),
+                ],
+                immediate_size: 0,
+            });
+
+        app.device
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("skinned_image.pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[SkinnedVertex::create_buffer_layout()],
+                },
+                primitive: PrimitiveState {
+                    topology: PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(ColorTargetState {
+                        format: app.surface.config.format,
+                        blend: Some(blend),
+                        write_mask: ColorWrites::all(),
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    });
+
+    match built {
+        Ok(pipeline) => Some(pipeline),
+        Err(err) => {
+            log::error!("the built-in skinned image shader could not be compiled: {err}");
+            None
+        }
+    }
+}
+
 /// Build the built-in image pipeline.
 ///
 /// The shader is part of the application itself, so a failure here means a
@@ -299,8 +401,8 @@ fn create_pipeline_with_blend(
             .create_pipeline_layout(&PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &[
-                    bindgroup_layout,
-                    &app.projection_bindgroup.projection_layout,
+                    Some(bindgroup_layout),
+                    Some(&app.projection_bindgroup.projection_layout),
                 ],
                 immediate_size: 0,
             });

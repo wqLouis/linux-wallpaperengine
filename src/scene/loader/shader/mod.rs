@@ -438,11 +438,11 @@ pub fn preprocess_pair_with_layout(
     // The macros the source defines itself are not external: the source
     // keeps its own definition of them.
     let defines = external_defines(defines, vert, frag);
-    // The layout is collected with the macros of this compilation, so that
-    // it describes the branch that is really compiled: a uniform that is
-    // only declared in a branch that is not taken must not be in the layout,
-    // and a uniform of the branch that is taken has to be.
-    let mut layout = layout::collect_layout_with_defines(vert, frag, headers, &defines);
+    // Flatten both stages once and reuse the result for layout collection and
+    // GLSL emission (previously each stage was flattened twice per compile).
+    let vert_flat = preprocessor::flatten(vert, headers, &defines);
+    let frag_flat = preprocessor::flatten(frag, headers, &defines);
+    let mut layout = layout::collect_layout_from_flattened(&vert_flat, &frag_flat);
     add_engine_uniforms(&mut layout, vert);
     add_engine_uniforms(&mut layout, frag);
     // The path of the shaders is in the layout: the warnings of the
@@ -469,22 +469,14 @@ pub fn preprocess_pair_with_layout(
         && !layout.uniform_decls.is_empty()
         && layout.total_uniform_size() <= u64::from(max_immediate_size);
 
-    let (mut vert_out, vert_emitted) = preprocess_with_layout_tracked(
-        vert,
-        ShaderStage::Vertex,
-        &layout,
-        headers,
-        &defines,
-        has_subgroup,
+    report_warnings(&shader_name(&layout, ShaderStage::Vertex), &vert_flat.warnings);
+    report_warnings(
+        &shader_name(&layout, ShaderStage::Fragment),
+        &frag_flat.warnings,
     );
-    let (mut frag_out, _) = preprocess_with_layout_tracked(
-        frag,
-        ShaderStage::Fragment,
-        &layout,
-        headers,
-        &defines,
-        has_subgroup,
-    );
+    let (mut vert_out, vert_emitted) =
+        emit_stage(&vert_flat, ShaderStage::Vertex, &layout, has_subgroup);
+    let (mut frag_out, _) = emit_stage(&frag_flat, ShaderStage::Fragment, &layout, has_subgroup);
 
     // Fix fragment shader varying writes: Vulkan GLSL `in` variables are read-only.
     // If a varying is assigned to in the fragment shader, rename the input and

@@ -166,9 +166,7 @@ pub fn start(config: AdapterConfig) -> Result<(), EngineError> {
 
     let mut writer = FrameWriter::new(&std::process::id().to_string()).map_err(EngineError::Io)?;
 
-    let mut frame = vec![0u8; frame_size(physical)];
     let mut current_output = output;
-    let mut last_frame: Option<Instant> = None;
     let mut frame_count: u64 = 0;
     let static_mode = config.target_fps == Some(0);
     // In static mode only a new frame is rendered when something changed.
@@ -198,7 +196,6 @@ pub fn start(config: AdapterConfig) -> Result<(), EngineError> {
             current_output = new_output;
             app.resize(physical);
             apply_fit(&mut app, config.fit_mode, physical);
-            frame = vec![0u8; frame_size(physical)];
             dirty = true;
         }
 
@@ -208,6 +205,8 @@ pub fn start(config: AdapterConfig) -> Result<(), EngineError> {
             continue;
         }
         dirty = false;
+
+        let frame_start = Instant::now();
 
         // ── Pointer position (depth parallax) ─────────────────────────
         {
@@ -231,18 +230,16 @@ pub fn start(config: AdapterConfig) -> Result<(), EngineError> {
         // once.
         report(&config.status, &mut app, false);
 
-        // ── Read the frame back and hand it to the extension ──────────
-        if !app.read_offscreen_frame(&mut frame) {
-            log::warn!("frame {}: failed to read the frame back", frame_count);
-        }
-
-        let path = match writer.write(&frame) {
-            Ok(path) => path.to_string_lossy().to_string(),
+        // ── Read the frame directly into the mmap'd /dev/shm slot ─────
+        let size = current_output.physical();
+        let (dst, path) = match writer.next_slot(frame_size(size)) {
+            Ok(slot) => slot,
             Err(e) => return Err(EngineError::Io(e)),
         };
 
-        let size = current_output.physical();
-        if let Err(e) = proxy.call_method("PushFrame", &(path, size[0], size[1])) {
+        if !app.read_offscreen_frame(dst, static_mode) {
+            log::warn!("frame {}: failed to read the frame back", frame_count);
+        } else if let Err(e) = proxy.call_method("PushFrame", &(path, size[0], size[1])) {
             log::error!("cannot push the frame to the extension: {}", e);
             return Err(EngineError::Bus(e));
         }
@@ -254,14 +251,12 @@ pub fn start(config: AdapterConfig) -> Result<(), EngineError> {
         // ── FPS limiting ──────────────────────────────────────────────
         if let Some(target_fps) = config.target_fps
             && target_fps > 0
-            && let Some(last) = last_frame
         {
             let min_delta = Duration::from_secs_f64(1.0 / target_fps as f64);
-            if let Some(remaining) = min_delta.checked_sub(last.elapsed()) {
+            if let Some(remaining) = min_delta.checked_sub(frame_start.elapsed()) {
                 std::thread::sleep(remaining);
             }
         }
-        last_frame = Some(Instant::now());
     }
 
     // Hide the background again when the app stops.

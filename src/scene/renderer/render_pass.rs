@@ -12,7 +12,6 @@ use super::{
     app::UserParams,
     buffer::Buffers,
     draw::{DrawObject, DrawQueue},
-    post_processor::effect_param::SystemUniforms,
     projection::ProjectionBindGroups,
     surface::{AppSurface, SurfaceTarget},
 };
@@ -48,22 +47,30 @@ pub fn render_final_pass<'a>(
     let (view, frame) = match &surface.target {
         SurfaceTarget::Swapchain(swapchain) => {
             let output = match swapchain.get_current_texture() {
-                Ok(frame) => {
+                CurrentSurfaceTexture::Success(frame) => {
                     log::trace!("acquired swapchain texture");
                     frame
                 }
-                Err(SurfaceError::Lost | SurfaceError::Outdated) => {
+                CurrentSurfaceTexture::Suboptimal(frame) => {
+                    log::trace!("acquired suboptimal swapchain texture");
+                    frame
+                }
+                CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Outdated => {
                     log::warn!("surface lost/outdated, reconfiguring...");
                     swapchain.configure(device, &surface.config);
                     return None;
                 }
-                Err(SurfaceError::Timeout) => {
+                CurrentSurfaceTexture::Timeout => {
                     log::warn!("surface timeout, reconfiguring...");
                     swapchain.configure(device, &surface.config);
                     return None;
                 }
-                Err(e) => {
-                    log::error!("surface error: {:?}", e);
+                CurrentSurfaceTexture::Occluded => {
+                    log::trace!("surface occluded, skipping frame");
+                    return None;
+                }
+                CurrentSurfaceTexture::Validation => {
+                    log::error!("surface validation error");
                     return None;
                 }
             };
@@ -103,40 +110,81 @@ pub fn render_final_pass<'a>(
         render_pass.set_vertex_buffer(0, buffers.vertex.slice(..));
         render_pass.set_index_buffer(buffers.index.slice(..), IndexFormat::Uint32);
         render_pass.set_bind_group(1, projection_bindgroup.projection.as_ref(), &[]);
+        render_pass.set_pipeline(&draw_queue.image_pipeline);
+        let mut using_skinned = false;
 
         for draw_object in draw_queue.queue.iter() {
-            render_pass.set_pipeline(&draw_queue.image_pipeline);
-
             // Use the intermediate result (post-effects) if available,
-            // otherwise use the original texture bind group
+            // otherwise use the original texture bind group.
             let bg = if let Some(ref pp) = draw_object.intermediates {
-                // Use cached final-pass bind group to avoid per-frame allocation.
-                pp.cached_final_bg_a
-                    .as_ref()
-                    .unwrap_or(&draw_object.bindgroup)
+                let cached = if pp.final_is_a.get() {
+                    pp.cached_final_bg_a.as_ref()
+                } else {
+                    pp.cached_final_bg_b.as_ref()
+                };
+                cached.unwrap_or(&draw_object.bindgroup)
             } else {
                 &draw_object.bindgroup
             };
-            render_pass.set_bind_group(0, bg, &[]);
-            render_pass.draw_indexed(
-                draw_object.index_range[0]..draw_object.index_range[1],
-                0,
-                0..1,
-            );
+
+            if let (Some(skin), Some(skinned_pipeline)) =
+                (&draw_object.skinning, &draw_queue.skinned_pipeline)
+            {
+                if !using_skinned {
+                    render_pass.set_pipeline(skinned_pipeline);
+                    using_skinned = true;
+                }
+                render_pass.set_vertex_buffer(0, skin.vertex_buffer.slice(..));
+                render_pass.set_index_buffer(skin.index_buffer.slice(..), IndexFormat::Uint32);
+                render_pass.set_bind_group(0, bg, &[]);
+                render_pass.set_bind_group(2, &skin.bone_bindgroup, &[]);
+                render_pass.draw_indexed(0..skin.index_count, 0, 0..1);
+            } else {
+                if using_skinned {
+                    render_pass.set_pipeline(&draw_queue.image_pipeline);
+                    render_pass.set_vertex_buffer(0, buffers.vertex.slice(..));
+                    render_pass.set_index_buffer(buffers.index.slice(..), IndexFormat::Uint32);
+                    using_skinned = false;
+                }
+                render_pass.set_bind_group(0, bg, &[]);
+                render_pass.draw_indexed(
+                    draw_object.index_range[0]..draw_object.index_range[1],
+                    0,
+                    0..1,
+                );
+            }
         }
     }
 
     frame
 }
 
+fn patch_dynamic_uniforms(
+    buf: &mut [u8],
+    bg: &crate::scene::renderer::effect_bindgroup::EffectBindGroup,
+    elapsed: f32,
+    screen_res: [u32; 2],
+    cursor_position: [f32; 2],
+) {
+    if let Some(off) = bg.time_offset {
+        buf[off..off + 4].copy_from_slice(&elapsed.to_le_bytes());
+    }
+    if let Some(off) = bg.screen_offset {
+        let w = screen_res[0] as f32;
+        let h = screen_res[1] as f32;
+        let screen = [w, h, w / h];
+        buf[off..off + 12].copy_from_slice(bytemuck::bytes_of(&screen));
+    }
+    if let Some(off) = bg.parallax_offset {
+        buf[off..off + 8].copy_from_slice(bytemuck::bytes_of(&cursor_position));
+    }
+}
+
 /// Write per-frame uniform data into effect bind group buffers.
 ///
-/// Uses a caller-provided reusable staging buffer to avoid per-frame
-/// heap allocations. The staging buffer is resized as needed for the
-/// largest uniform block.
-///
-/// Effect uniforms always use the identity projection matrix since
-/// effect pipelines operate in NDC/texture space.
+/// Copies the pre-baked static uniform bytes into the caller's reusable
+/// staging buffer and patches only the dynamic fields (`g_Time`, `g_Screen`,
+/// `g_ParallaxPosition`). Static-only uniform buffers are uploaded once.
 ///
 /// Steps that use immediates (push constants) are skipped here — their
 /// data is written directly via `set_immediates()` in the render pass.
@@ -148,47 +196,35 @@ pub fn write_effect_uniforms(
     screen_res: [u32; 2],
     user_params: &UserParams,
 ) {
-    // Identity matrix — effect pipelines always work in NDC space.
-    let identity: [[f32; 4]; 4] = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-
     for draw_object in objects {
         for step in &draw_object.effect_steps {
             // Skip steps that use immediates — data is pushed per render pass.
             if step.pipedata.layout.use_immediates {
                 continue;
             }
-            if let Some(ref buf) = step.bindgroup.uniform_buffer {
-                let buf_size = step.bindgroup.uniform_layout.total_size() as usize;
-                // Reuse the caller's staging buffer; grow if needed (amortized).
-                if staging.len() < buf_size {
-                    staging.resize(buf_size, 0);
-                }
-                // Zero out the slice we'll use (populate_effect_params calls
-                // write_all_defaults first, but being explicit is safe).
-                staging[..buf_size].fill(0);
-
-                let sys = SystemUniforms {
-                    screen_resolution: screen_res,
-                    tex_resolutions: step.bindgroup.tex_resolutions.clone(),
-                    cursor_position: user_params.cursor_position,
-                };
-
-                step.bindgroup.uniform_layout.populate_effect_params(
-                    &mut staging[..buf_size],
-                    &step.bindgroup.constants,
-                    &step.bindgroup.material_keys,
-                    elapsed,
-                    &identity,
-                    &sys,
-                );
-
-                queue.write_buffer(buf, 0, &staging[..buf_size]);
+            let bg = &step.bindgroup;
+            let Some(ref buf) = bg.uniform_buffer else {
+                continue;
+            };
+            if !bg.has_dynamic_uniforms() && bg.uploaded_static.get() {
+                continue;
             }
+
+            let baked = &bg.baked_uniforms;
+            let buf_size = baked.len();
+            if staging.len() < buf_size {
+                staging.resize(buf_size, 0);
+            }
+            staging[..buf_size].copy_from_slice(baked);
+            patch_dynamic_uniforms(
+                &mut staging[..buf_size],
+                bg,
+                elapsed,
+                screen_res,
+                user_params.cursor_position,
+            );
+            queue.write_buffer(buf, 0, &staging[..buf_size]);
+            bg.uploaded_static.set(true);
         }
     }
 }
@@ -202,32 +238,19 @@ pub fn build_immediates_data<'a>(
     screen_res: [u32; 2],
     user_params: &UserParams,
 ) -> &'a [u8] {
-    let buf_size = step.bindgroup.uniform_layout.total_size() as usize;
+    let bg = &step.bindgroup;
+    let baked = &bg.baked_uniforms;
+    let buf_size = baked.len();
     if staging.len() < buf_size {
         staging.resize(buf_size, 0);
     }
-    staging[..buf_size].fill(0);
-
-    let identity: [[f32; 4]; 4] = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-
-    let sys = SystemUniforms {
-        screen_resolution: screen_res,
-        tex_resolutions: step.bindgroup.tex_resolutions.clone(),
-        cursor_position: user_params.cursor_position,
-    };
-
-    step.bindgroup.uniform_layout.populate_effect_params(
+    staging[..buf_size].copy_from_slice(baked);
+    patch_dynamic_uniforms(
         &mut staging[..buf_size],
-        &step.bindgroup.constants,
-        &step.bindgroup.material_keys,
+        bg,
         elapsed,
-        &identity,
-        &sys,
+        screen_res,
+        user_params.cursor_position,
     );
 
     &staging[..buf_size]

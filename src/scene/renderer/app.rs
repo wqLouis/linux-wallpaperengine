@@ -40,6 +40,15 @@ impl Default for UserParams {
     }
 }
 
+/// One slot in the double-buffered off-screen readback ring.
+struct ReadbackSlot {
+    buffer: Buffer,
+    width: u32,
+    height: u32,
+    bytes_per_row: usize,
+    pending: bool,
+}
+
 /// Application state owning all WGPU resources.
 pub struct WgpuApp {
     pub surface: AppSurface,
@@ -96,8 +105,10 @@ pub struct WgpuApp {
     /// must not be flooded with it.
     pub(crate) reported_passes: Vec<&'static str>,
 
-    /// Staging buffer used to copy off-screen frames back to the CPU.
-    readback_buffer: Option<Buffer>,
+    /// Double-buffered staging slots used to pipeline off-screen readbacks.
+    readback_slots: [Option<ReadbackSlot>; 2],
+    /// Next slot index to enqueue an off-screen texture-to-buffer copy into.
+    readback_write_idx: usize,
 }
 
 impl WgpuApp {
@@ -122,10 +133,9 @@ impl WgpuApp {
         assets_path: Option<String>,
         show_progress: bool,
     ) -> Result<Self, EngineError> {
-        let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::VULKAN | Backends::METAL,
-            ..Default::default()
-        });
+        let mut desc = InstanceDescriptor::new_without_display_handle();
+        desc.backends = Backends::VULKAN | Backends::METAL;
+        let instance = Instance::new(desc);
 
         let adapter = instance
             .request_adapter(&RequestAdapterOptions {
@@ -233,7 +243,8 @@ impl WgpuApp {
             has_subgroup,
             show_progress,
             view_scale: [1.0, 1.0],
-            readback_buffer: None,
+            readback_slots: [None, None],
+            readback_write_idx: 0,
             target_fps: None,
             reported_passes: Vec::new(),
         })
@@ -286,9 +297,7 @@ impl WgpuApp {
             &params,
         );
 
-        let has_intermediates = draw_queue.queue.iter().any(|o| o.intermediates.is_some());
-
-        if has_intermediates {
+        if draw_queue.has_intermediates {
             let frame = intermediate_pass::FrameParams {
                 projection_bindgroup: &self.projection_bindgroup,
                 post_process,
@@ -298,7 +307,6 @@ impl WgpuApp {
             };
             let failures = intermediate_pass::render_intermediate_passes(
                 &mut encoder,
-                &self.device,
                 draw_queue,
                 &frame,
                 &mut self.uniform_staging,
@@ -331,6 +339,67 @@ impl WgpuApp {
             self.clear_color,
         );
 
+        // When rendering off-screen, record the copy into the double-buffered
+        // readback slot in the same encoder so CPU readback of frame N-1 can
+        // overlap GPU rendering of frame N.
+        if matches!(output, Some(FinalFrame::Offscreen))
+            && let Some(offscreen) = self.surface.offscreen()
+        {
+            let width = self.surface.config.width;
+            let height = self.surface.config.height;
+            let row_bytes = width as usize * 4;
+            let bytes_per_row = row_bytes.div_ceil(256) * 256;
+            let size = (bytes_per_row * height as usize) as u64;
+
+            let idx = self.readback_write_idx;
+            let recreate = match self.readback_slots[idx].as_ref() {
+                Some(slot) => {
+                    slot.buffer.size() < size || slot.width != width || slot.height != height
+                }
+                None => true,
+            };
+            if recreate {
+                let buffer = self.device.create_buffer(&BufferDescriptor {
+                    label: Some("frame readback"),
+                    size,
+                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                self.readback_slots[idx] = Some(ReadbackSlot {
+                    buffer,
+                    width,
+                    height,
+                    bytes_per_row,
+                    pending: false,
+                });
+            }
+            if let Some(slot) = self.readback_slots[idx].as_mut() {
+                encoder.copy_texture_to_buffer(
+                    TexelCopyTextureInfo {
+                        texture: &offscreen.texture,
+                        mip_level: 0,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    TexelCopyBufferInfo {
+                        buffer: &slot.buffer,
+                        layout: TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(slot.bytes_per_row as u32),
+                            rows_per_image: Some(height),
+                        },
+                    },
+                    Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                slot.pending = true;
+                self.readback_write_idx ^= 1;
+            }
+        }
+
         self.queue.submit(Some(encoder.finish()));
 
         match output {
@@ -345,6 +414,8 @@ impl WgpuApp {
 
     pub fn resize(&mut self, size: [u32; 2]) {
         self.surface.resize(&self.device, size);
+        self.readback_slots = [None, None];
+        self.readback_write_idx = 0;
     }
 
     /// Scale the camera projection in NDC space.
@@ -375,83 +446,46 @@ impl WgpuApp {
             .write_buffer(&buffers.projection, 0, bytemuck::bytes_of(&uniform));
     }
 
-    /// Copy the off-screen frame into `dst` (tightly packed RGBA8).
+    /// Copy a completed off-screen frame from the double-buffered readback
+    /// ring directly into `dst` (tightly packed RGBA8).
     ///
-    /// Returns false when the scene is not rendered off-screen or when the
-    /// copy failed.
-    pub fn read_offscreen_frame(&mut self, dst: &mut [u8]) -> bool {
-        let (texture, width, height) = {
-            let Some(offscreen) = self.surface.offscreen() else {
-                return false;
-            };
-            (
-                offscreen.texture.clone(),
-                self.surface.config.width,
-                self.surface.config.height,
-            )
+    /// When `drain` is `false` and the previous frame's slot is pending, that
+    /// older slot is read so CPU readback overlaps GPU rendering of the current
+    /// frame. When `drain` is `true` (e.g. static mode), the most recently
+    /// submitted slot is read instead.
+    pub fn read_offscreen_frame(&mut self, dst: &mut [u8], drain: bool) -> bool {
+        if self.surface.offscreen().is_none() {
+            return false;
+        }
+
+        let prev_idx = self.readback_write_idx;
+        let curr_idx = self.readback_write_idx ^ 1;
+        let slot_idx = if !drain && self.readback_slots[prev_idx].as_ref().is_some_and(|s| s.pending) {
+            prev_idx
+        } else {
+            curr_idx
         };
 
-        let row_bytes = width as usize * 4;
-        if dst.len() < row_bytes * height as usize {
+        let Some(slot) = self.readback_slots[slot_idx].as_mut() else {
+            return false;
+        };
+        if !slot.pending {
+            return false;
+        }
+
+        let row_bytes = slot.width as usize * 4;
+        let total_bytes = row_bytes * slot.height as usize;
+        if dst.len() < total_bytes {
             log::error!(
                 "readback buffer too small: {} < {}",
                 dst.len(),
-                row_bytes * height as usize
+                total_bytes
             );
             return false;
         }
 
-        // The copy destination has to be aligned to 256 bytes per row.
-        let bytes_per_row = row_bytes.div_ceil(256) * 256;
-        let size = bytes_per_row * height as usize;
-
-        let recreate = match self.readback_buffer.as_ref() {
-            Some(buffer) => buffer.size() < size as u64,
-            None => true,
-        };
-        if recreate {
-            self.readback_buffer = Some(self.device.create_buffer(&BufferDescriptor {
-                label: Some("frame readback"),
-                size: size as u64,
-                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }));
-        }
-        // The buffer is there: it was just created when it was missing
-        // or too small.
-        let Some(buffer) = self.readback_buffer.as_ref() else {
-            log::error!("the readback buffer is missing");
-            return false;
-        };
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor::default());
-        encoder.copy_texture_to_buffer(
-            TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            TexelCopyBufferInfo {
-                buffer,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row as u32),
-                    rows_per_image: Some(height),
-                },
-            },
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-
         // Map the staging buffer and wait for the copy to complete.
-        let slice = buffer.slice(..);
+        let slice = slot.buffer.slice(..);
         let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = mapped.clone();
         slice.map_async(MapMode::Read, move |result| {
@@ -475,13 +509,18 @@ impl WgpuApp {
 
         {
             let data = slice.get_mapped_range();
-            for row in 0..height as usize {
-                let src = &data[row * bytes_per_row..row * bytes_per_row + row_bytes];
-                let dst_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
-                dst_row.copy_from_slice(src);
+            if slot.bytes_per_row == row_bytes {
+                dst[..total_bytes].copy_from_slice(&data[..total_bytes]);
+            } else {
+                for row in 0..slot.height as usize {
+                    let src = &data[row * slot.bytes_per_row..row * slot.bytes_per_row + row_bytes];
+                    let dst_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+                    dst_row.copy_from_slice(src);
+                }
             }
         }
-        buffer.unmap();
+        slot.buffer.unmap();
+        slot.pending = false;
 
         true
     }

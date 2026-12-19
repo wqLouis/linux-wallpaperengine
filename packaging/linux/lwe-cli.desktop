@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Linux Wallpaper Engine CLI
+GenericName=Wallpaper Engine CLI
+Comment=Command line renderer for Wallpaper Engine wallpapers
+Exec=lwe-cli
+Icon=lwe-gui
+Terminal=true
+Categories=Utility;

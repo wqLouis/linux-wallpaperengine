@@ -7,7 +7,7 @@
 
 use std::{rc::Rc};
 
-use super::{EffectLayout, collect_default_defines, collect_layout, collect_source_defines};
+use super::{EffectLayout, collect_default_defines, collect_source_defines};
 use crate::collections::{Map};
 
 /// A parsed vertex/fragment shader pair.
@@ -36,7 +36,6 @@ impl ShaderProgram {
         let vertex = super::dialect::normalize(&vertex);
         let fragment = super::dialect::normalize(&fragment);
 
-        let layout = collect_layout(&vertex, &fragment, &headers);
         let default_defines = collect_default_defines(&vertex, &fragment);
 
         // Vertex macros take priority over fragment macros, matching the
@@ -45,6 +44,18 @@ impl ShaderProgram {
         for (name, value) in collect_source_defines(&fragment) {
             source_defines.entry(name).or_insert(value);
         }
+
+        // Reuse the already-collected defines instead of rescanning both stages.
+        let mut combined_defines = default_defines.clone();
+        for (name, value) in &source_defines {
+            combined_defines
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        let mut layout =
+            super::layout::collect_layout_with_defines(&vertex, &fragment, &headers, &combined_defines);
+        super::add_engine_uniforms(&mut layout, &vertex);
+        super::add_engine_uniforms(&mut layout, &fragment);
 
         Self {
             vertex,

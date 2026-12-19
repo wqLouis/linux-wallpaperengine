@@ -62,7 +62,7 @@ pub fn get_or_create_pipeline(
         pass_combos,
     )?;
     let rc = Rc::clone(&data.pipeline);
-    pipelines.insert(cache_key, data);
+    pipelines.insert(cache_key, Rc::new(data));
     Some(rc)
 }
 
@@ -93,7 +93,7 @@ pub fn create_effect_pipeline_for_multipass(
         pass_combos,
     )?;
     let rc = Rc::clone(&data.pipeline);
-    pipelines.insert(cache_key, data);
+    pipelines.insert(cache_key, Rc::new(data));
     Some(rc)
 }
 
@@ -244,7 +244,7 @@ fn compile_pipeline(
             .device
             .create_pipeline_layout(&PipelineLayoutDescriptor {
                 label: None,
-                bind_group_layouts: &[&effect_bgl, ctx.projection_bgl],
+                bind_group_layouts: &[Some(&effect_bgl), Some(ctx.projection_bgl)],
                 immediate_size,
             });
         let pipeline = ctx

@@ -5,16 +5,21 @@
 //! extension can read a complete frame while the next one is rendered.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// A file holding one frame.
+use memmap2::MmapMut;
+
+/// A memory-mapped shared file holding one frame.
 struct FrameFile {
     path: PathBuf,
+    path_str: String,
     file: File,
+    mmap: Option<MmapMut>,
+    mapped_len: usize,
 }
 
-/// Writes frames into shared memory files.
+/// Manages double-buffered memory-mapped shared frame files.
 pub struct FrameWriter {
     files: Vec<FrameFile>,
     next: usize,
@@ -31,35 +36,44 @@ impl FrameWriter {
 
         for index in 0..2 {
             let path = dir.join(format!("lwe-frame-{}-{index}.rgba", tag));
+            let path_str = path.to_string_lossy().into_owned();
             let file = OpenOptions::new()
                 .create(true)
+                .read(true)
                 .write(true)
                 .truncate(true)
                 .open(&path)?;
-            files.push(FrameFile { path, file });
+            files.push(FrameFile {
+                path,
+                path_str,
+                file,
+                mmap: None,
+                mapped_len: 0,
+            });
         }
 
         Ok(Self { files, next: 0 })
     }
 
-    /// Write a frame and return the path it was written to.
+    /// Return a mutable slice directly backed by the next `/dev/shm` file
+    /// together with its cached path string.
     ///
-    /// The frame is written completely before the path is handed out, so the
-    /// reader always sees a consistent image.
-    pub fn write(&mut self, data: &[u8]) -> io::Result<&Path> {
+    /// The file is only resized and re-mapped on first use or resolution
+    /// change, eliminating per-frame intermediate buffers and write syscalls.
+    pub fn next_slot(&mut self, len: usize) -> io::Result<(&mut [u8], &str)> {
         let index = self.next;
         self.next = (self.next + 1) % self.files.len();
 
         let frame = &mut self.files[index];
-
-        // Rewind first: truncating the file does not move the write cursor,
-        // so the frame would be appended after the previous one.
-        frame.file.seek(SeekFrom::Start(0))?;
-        frame.file.write_all(data)?;
-        // Make sure the file has exactly the size of the frame.
-        frame.file.set_len(data.len() as u64)?;
-
-        Ok(&frame.path)
+        if frame.mmap.is_none() || frame.mapped_len != len {
+            frame.mmap = None;
+            frame.file.set_len(len as u64)?;
+            let mmap = unsafe { MmapMut::map_mut(&frame.file)? };
+            frame.mmap = Some(mmap);
+            frame.mapped_len = len;
+        }
+        let slice = frame.mmap.as_mut().expect("mmap initialized");
+        Ok((slice, &frame.path_str))
     }
 }
 
