@@ -40,12 +40,17 @@ rodio = { version = "0.21.1", default-features = false, features = [
 ] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149" }
-smithay-client-toolkit = { version = "0.20.0", default-features = false }
-wayland-client = "0.31.12"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wgpu = { version = "29.0.4", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl", "glsl"] }
 winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zbus = "5"
+
+# The wlr-layer-shell adapter only exists on Wayland.  `smithay-client-toolkit`
+# pulls `rustix::pipe::pipe_with`, which rustix gates out on Apple targets, so
+# the whole stack has to stay off macOS.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+smithay-client-toolkit = { version = "0.20.0", default-features = false }
+wayland-client = "0.31.12"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [dev-dependencies]
 # The shader preprocessor is verified against the shader compiler wgpu uses:

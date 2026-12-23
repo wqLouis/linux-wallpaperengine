@@ -42,7 +42,10 @@ use std::time::{Duration, Instant};
 
 use crate::engine::EngineConfig;
 use crate::engine::source::WallpaperSource;
+#[cfg(not(target_os = "macos"))]
 use crate::scene::adapters::{AdapterConfig, wlr_app};
+#[cfg(target_os = "macos")]
+use crate::scene::adapters::AdapterConfig;
 use crate::scene::error::{EngineError, EngineProblem};
 
 /// How long the wallpaper has to come up before the host gives up on it.
@@ -271,7 +274,25 @@ fn run(
 
     // The adapter owns the Wayland connection, the layer surface and the
     // graphics app: they are created on this thread and stay here.
-    match wlr_app::run(adapter, Some(commands)) {
+    //
+    // The macOS adapter builds an AppKit window, and AppKit refuses to do
+    // that anywhere but the main thread — this runs on a worker thread, so
+    // the wallpaper cannot be started from here.  `lwe-cli -m mac` drives
+    // the adapter from the main thread instead.
+    //
+    // TODO: hand the adapter off to the main thread (and give `mac_app` a
+    // `run` with a command loop) so the GUI works on macOS too.
+    #[cfg(target_os = "macos")]
+    let outcome: Result<(), EngineError> = {
+        let _ = (&commands, &adapter);
+        Err(EngineError::Failed(
+            "the macOS adapter has to run on the main thread: use `lwe-cli -m mac`",
+        ))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let outcome = wlr_app::run(adapter, Some(commands));
+
+    match outcome {
         Ok(()) => {
             let _ = status.send(EngineStatus::Stopped);
         }
