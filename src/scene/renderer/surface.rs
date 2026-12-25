@@ -55,9 +55,9 @@ impl AppSurface {
         device: &Device,
         size: [u32; 2],
     ) -> Result<Self, wgpu::CreateSurfaceError> {
-        match surface {
+        let surface = match surface {
             InitAppSurface::Offscreen { width, height } => {
-                Ok(Self::new_offscreen(device, width.max(1), height.max(1)))
+                Self::new_offscreen(device, width.max(1), height.max(1))
             }
             InitAppSurface::Raw((raw_display_handle, raw_window_handle)) => {
                 let wgpu_surface: Surface<'_> = unsafe {
@@ -76,7 +76,7 @@ impl AppSurface {
                 // the app renders as fast as possible), Immediate has no vsync.
                 let present_mode = pick_present_mode(&cap.present_modes);
 
-                Ok(Self {
+                Self {
                     target: SurfaceTarget::Swapchain(wgpu_surface),
                     config: SurfaceConfiguration {
                         usage: TextureUsages::RENDER_ATTACHMENT,
@@ -88,14 +88,14 @@ impl AppSurface {
                         view_formats: vec![],
                         desired_maximum_frame_latency: 2,
                     },
-                })
+                }
             }
             InitAppSurface::Winit(window) => {
                 let wgpu_surface = instance.create_surface(window)?;
                 let cap = wgpu_surface.get_capabilities(adapter);
                 let present_mode = pick_present_mode(&cap.present_modes);
 
-                Ok(Self {
+                Self {
                     target: SurfaceTarget::Swapchain(wgpu_surface),
                     config: SurfaceConfiguration {
                         usage: TextureUsages::RENDER_ATTACHMENT,
@@ -107,9 +107,20 @@ impl AppSurface {
                         view_formats: vec![],
                         desired_maximum_frame_latency: 2,
                     },
-                })
+                }
             }
+        };
+
+        // A swapchain has to be configured before the first frame is acquired:
+        // `get_current_texture` fails with "Surface is not configured for
+        // presentation" otherwise.  The adapters that handle a resize event
+        // configure it on the way in; the ones that never resize (macOS) do
+        // not, so it is done here, for every caller at once.
+        if let SurfaceTarget::Swapchain(wgpu_surface) = &surface.target {
+            wgpu_surface.configure(device, &surface.config);
         }
+
+        Ok(surface)
     }
 
     /// Create an off-screen render target.

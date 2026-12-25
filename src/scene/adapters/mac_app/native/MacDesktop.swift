@@ -23,15 +23,19 @@ private final class MetalHostView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
 
-        wantsLayer = true
-
         if let device = MTLCreateSystemDefaultDevice() {
             let layer = CAMetalLayer()
             layer.device = device
             layer.pixelFormat = .bgra8Unorm
             layer.framebufferOnly = true
+            // A layer-HOSTING view: the layer has to be assigned before
+            // `wantsLayer`, otherwise AppKit makes the view layer-BACKED and
+            // owns the layer itself — wgpu then draws into a CAMetalLayer
+            // that is not the one on screen.
             self.layer = layer
         }
+
+        wantsLayer = true
     }
 
     required init?(coder: NSCoder) {
@@ -78,15 +82,23 @@ public func lwe_mac_create_window(_ width: Double, _ height: Double) -> UnsafeMu
     window.ignoresMouseEvents = true
     // kCGDesktopWindowLevel (20): above the desktop picture, below the
     // desktop icons (kCGDesktopIconWindowLevel, 25) and the Dock.
-    window.level = 20
+    window.level = NSWindow.Level(rawValue: 20)
     window.collectionBehavior = [.canJoinAllSpaces,
                                  .stationary,
                                  .ignoresCycle,
                                  .fullScreenAuxiliary]
     window.setFrame(frame, display: true)
 
-    // The layer draws in device pixels, so it has to know the scale factor.
-    view.layer?.contentsScale = screen?.backingScaleFactor ?? 1.0
+    // The layer draws in device pixels, so it has to know the scale factor
+    // and the size of the drawable: a CAMetalLayer with a zero `drawableSize`
+    // hands out no drawable at all, and every frame fails.
+    let backingScale = screen?.backingScaleFactor ?? 1.0
+    if let layer = view.layer as? CAMetalLayer {
+        layer.contentsScale = backingScale
+        layer.frame = CGRect(origin: .zero, size: frame.size)
+        layer.drawableSize = CGSize(width: frame.size.width * backingScale,
+                                    height: frame.size.height * backingScale)
+    }
 
     // Send the window to the back of its level, so the Dock and the desktop
     // icons stay in front of it.

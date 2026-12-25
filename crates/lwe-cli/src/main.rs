@@ -9,8 +9,10 @@ use linux_wallpaper_engine::scene::adapters::FitMode;
 #[cfg(target_os = "macos")]
 use linux_wallpaper_engine::scene::adapters::mac_app;
 use linux_wallpaper_engine::scene::adapters::{
-    AdapterConfig, gnome_app, wallpaper_source, winit_adapter, wlr_app,
+    AdapterConfig, gnome_app, wallpaper_source, winit_adapter,
 };
+#[cfg(not(target_os = "macos"))]
+use linux_wallpaper_engine::scene::adapters::wlr_app;
 use linux_wallpaper_engine::scene::error::EngineError;
 
 // ── Root CLI ─────────────────────────────────────────────────────────────────
@@ -353,7 +355,18 @@ fn main() {
 fn run_adapter(mode: &str, config: AdapterConfig) -> Result<(), EngineError> {
     match mode {
         "winit" => winit_adapter::start(config),
-        "wlr" => wlr_app::start(config),
+        "wlr" => {
+            #[cfg(not(target_os = "macos"))]
+            {
+                wlr_app::start(config)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = config;
+                eprintln!("The 'wlr' display mode is not available on macOS; use -m mac");
+                std::process::exit(1);
+            }
+        }
         "gnome" => gnome_app::start(config),
         "mac" => {
             #[cfg(target_os = "macos")]
