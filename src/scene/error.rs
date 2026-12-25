@@ -145,25 +145,25 @@ impl std::error::Error for EngineProblem {
 #[derive(Debug)]
 pub enum WindowError {
     /// The connection to the display server failed.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Connect(wayland_client::ConnectError),
     /// The display server does not offer the protocol the adapter needs.
     MissingProtocol(&'static str),
     /// The display server reported a protocol error.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Protocol(wayland_client::backend::WaylandError),
     /// The windowing system refused to create its event loop.
     EventLoop(winit::error::EventLoopError),
     /// The windowing system refused to create the window.
     Create(winit::error::OsError),
     /// The display server sent an event that could not be dispatched.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Dispatch(wayland_client::DispatchError),
     /// The globals of the display server could not be read.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Globals(wayland_client::globals::GlobalError),
     /// A protocol of the display server could not be bound.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     Bind(wayland_client::globals::BindError),
 }
 
@@ -241,28 +241,28 @@ impl std::error::Error for EngineError {
 impl fmt::Display for WindowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Connect(error) => {
                 write!(f, "the display server is not reachable: {error}")
             }
             WindowError::MissingProtocol(protocol) => {
                 write!(f, "the display server does not support {protocol}")
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Protocol(error) => {
                 write!(f, "the display server reported an error: {error}")
             }
             WindowError::EventLoop(error) => write!(f, "the event loop failed: {error}"),
             WindowError::Create(error) => write!(f, "the window could not be created: {error}"),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Dispatch(error) => {
                 write!(f, "the display server sent an event that failed: {error}")
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Globals(error) => {
                 write!(f, "the display server did not answer: {error}")
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Bind(error) => {
                 write!(f, "the display server does not offer the protocol: {error}")
             }
@@ -273,18 +273,18 @@ impl fmt::Display for WindowError {
 impl std::error::Error for WindowError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Connect(error) => Some(error),
             WindowError::MissingProtocol(_) => None,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Protocol(error) => Some(error),
             WindowError::EventLoop(error) => Some(error),
             WindowError::Create(error) => Some(error),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Dispatch(error) => Some(error),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Globals(error) => Some(error),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             WindowError::Bind(error) => Some(error),
         }
     }

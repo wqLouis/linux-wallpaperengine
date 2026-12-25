@@ -44,10 +44,10 @@ wgpu = { version = "29.0.4", default-features = false, features = ["std", "parki
 winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 zbus = "5"
 
-# The wlr-layer-shell adapter only exists on Wayland.  `smithay-client-toolkit`
+# The wlr-layer-shell adapter only exists on Linux/Wayland.  `smithay-client-toolkit`
 # pulls `rustix::pipe::pipe_with`, which rustix gates out on Apple targets, so
-# the whole stack has to stay off macOS.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# the whole stack lives in the Linux-only dependency table.
+[target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit = { version = "0.20.0", default-features = false }
 wayland-client = "0.31.12"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

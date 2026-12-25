@@ -6,14 +6,9 @@ use log::LevelFilter;
 
 use linux_wallpaper_engine::engine::EngineStatus;
 use linux_wallpaper_engine::scene::adapters::FitMode;
-#[cfg(target_os = "macos")]
-use linux_wallpaper_engine::scene::adapters::mac_app;
-use linux_wallpaper_engine::scene::adapters::{
-    AdapterConfig, gnome_app, wallpaper_source, winit_adapter,
-};
-#[cfg(not(target_os = "macos"))]
-use linux_wallpaper_engine::scene::adapters::wlr_app;
-use linux_wallpaper_engine::scene::error::EngineError;
+use linux_wallpaper_engine::scene::adapters::{AdapterConfig, wallpaper_source};
+
+mod platform;
 
 // ── Root CLI ─────────────────────────────────────────────────────────────────
 
@@ -336,7 +331,7 @@ fn main() {
         status: Some(status_tx.clone()),
     };
 
-    let result = run_adapter(&cli.modes, config);
+    let result = platform::run_adapter(&cli.modes, config);
 
     // The adapter is done: the status channel is closed and the thread
     // that prints the problems ends.
@@ -348,44 +343,5 @@ fn main() {
     if let Err(error) = result {
         eprintln!("error: {}", error.trace());
         std::process::exit(1);
-    }
-}
-
-/// Runs the adapter of the display mode.
-fn run_adapter(mode: &str, config: AdapterConfig) -> Result<(), EngineError> {
-    match mode {
-        "winit" => winit_adapter::start(config),
-        "wlr" => {
-            #[cfg(not(target_os = "macos"))]
-            {
-                wlr_app::start(config)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = config;
-                eprintln!("The 'wlr' display mode is not available on macOS; use -m mac");
-                std::process::exit(1);
-            }
-        }
-        "gnome" => gnome_app::start(config),
-        "mac" => {
-            #[cfg(target_os = "macos")]
-            {
-                mac_app::start(config)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = config;
-                eprintln!("The 'mac' display mode is only available on macOS");
-                Ok(())
-            }
-        }
-        _ => {
-            eprintln!(
-                "Unknown display mode '{}'. Valid: wlr, winit, gnome, mac",
-                mode
-            );
-            std::process::exit(1);
-        }
     }
 }

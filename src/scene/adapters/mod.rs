@@ -70,7 +70,7 @@ pub mod gnome_app;
 #[cfg(target_os = "macos")]
 pub mod mac_app;
 pub mod winit_adapter;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub mod wlr_app;
 
 pub use failures::RenderFailures;
